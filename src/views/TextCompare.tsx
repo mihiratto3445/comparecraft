@@ -1,29 +1,43 @@
 import { ask, emit, isEmbedded, listen, open as openDialog, save as saveDialog, readText, writeText } from "../host";
 import { settings } from "../settings";
-import { batch, createEffect, createMemo, createSignal, For, Index, on, onCleanup, onMount, Show } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, Index, on, onCleanup, onMount, Show, untrack, type JSX } from "solid-js";
 import { api, basename, defaultRules, errText, fmtSize, fmtTime, type DiffResult, type Row, type Rules, type TextFile } from "../api";
-import { Btn, editorRowHeight, Highlighted, Modal, PathBar, useViewport, WrappedText } from "../components/common";
-import { fixedLayout, layoutRange, PROBE, rowLayout, useWrapMetrics, wrapper } from "../wrap";
+import { Btn, editorRowHeight, EolMark, Modal, PathBar, usePaneFocus, useViewport } from "../components/common";
 import { mapOffset, ordered, type TextPos, type TextSel } from "../textSelection";
 import { dropTarget, sideDrop } from "../fileDrop";
 import { showContextMenu } from "../components/ContextMenu";
 import { externalCommands, shellWords } from "../components/external";
-import FindBar from "../components/FindBar";
+import FindBar, { searchPattern } from "../components/FindBar";
+import { clipTokens, RichText } from "../components/RichText";
+import { tokenizeLines, type Token } from "../grammar";
+import { textFormatFor, type FileFormat } from "../fileFormats";
+import { FormatPanel, convertOnSave, convertOnLoad } from "../components/FormatPanel";
+import { AlignDetails, HexDetails } from "../components/TextDetails";
 import { promptText } from "../components/Prompt";
-import { displayKeys, registerCommands, type Command, type MenuRef } from "../commands";
+import { dispatchKey, displayKeys, registerCommands, type Command, type MenuRef } from "../commands";
 import { openTab, persistSession, reportComparison, updateTab, type Tab } from "../store";
+import { isArchiveFile } from "../archivePath";
 import { textStatus, type ComparisonStatus } from "../comparisonStatus";
 import { textInfo } from "../components/InfoDialog";
 import { saveSession as saveNamedSession, sessionCommands } from "./sessionMenu";
 import { ReplacementDialog, RulesPanel } from "../components/RulesPanel";
 import { SessionButtons, SessionSaveButton } from "../components/SessionTools";
+import { expandTabs, monoCharWidth, wrapCount, wrapSegments } from "../wrap";
 
 type Side = 0 | 1;
 type Filter = "all" | "diffs" | "context" | "same";
+/** What the pane under the editor shows (View › Details). */
+type DetailsMode = "text" | "hex" | "align";
 /** A manual alignment boundary: left line `l` and right line `r` start a new aligned segment. */
 type Cut = { l: number; r: number };
 
 const other = (s: Side): Side => (s === 0 ? 1 : 0);
+/** Tab width when neither the file format nor the options set one. */
+const DEFAULT_TAB = 4;
+/** Combined size above which binary files wait for "Compare as text anyway" (1 MiB). */
+const BINARY_TEXT_LIMIT = 1 << 20;
+/** Keys that edit text inside the line editor even with Ctrl/Alt/Cmd held (select all, clipboard, undo, word moves). */
+const LINE_EDIT_KEYS: ReadonlySet<string> = new Set(["a", "c", "v", "x", "z", "y", "arrowleft", "arrowright", "backspace", "delete", "home", "end", "control", "alt", "meta", "shift"]);
 const keyOf = (s: Side) => (s === 0 ? "l" : "r") as "l" | "r";
 const splitLines = (t: string) => {
   const a = t.split(/\r\n|\n|\r/);
@@ -118,11 +132,17 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
   const [errors, setErrors] = createSignal<[string, string]>(["", ""]);
   const [rules, setRules] = createSignal<Rules>({ ...defaultRules(), ...((tab().options.rules as Rules) ?? {}) });
   const [ignoreUnimportant, setIgnoreUnimportant] = createSignal((tab().options.ignoreUnimportant as boolean) ?? false);
+  const [wrap, setWrap] = createSignal((tab().options.wordWrap as boolean) ?? false);
+  /** View > Visible Whitespace: draws spaces, tabs and line endings. */
+  const [showWs, setShowWs] = createSignal((tab().options.visibleWhitespace as boolean) ?? false);
+  /** All three whitespace rules on: the "Ignore whitespace" toolbar toggle's state. */
+  const wsIgnored = () => rules().ignoreLeadingWs && rules().ignoreTrailingWs && rules().ignoreEmbeddedWs;
   const [result, setResult] = createSignal<DiffResult | null>(null);
   const [filter, setFilter] = createSignal<Filter>("all");
   const [cur, setCur] = createSignal(-1);
   const [selRow, setSelRow] = createSignal(-1);
   const [selSide, setSelSide] = createSignal<Side>(0);
+  const paneFocus = usePaneFocus<Side>(0, setSelSide);
   /** Other end of a line (row range) selection, or -1 when only the caret row is selected. */
   const [selAnchor, setSelAnchor] = createSignal(-1);
   /** Text selected by dragging; its rows are mirrored into the row selection above. */
@@ -131,7 +151,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
   const [alignFrom, setAlignFrom] = createSignal<{ side: Side; line: number } | null>(null);
   const [ignoredKeys, setIgnoredKeys] = createSignal<Set<string>>(new Set());
   const [replacing, setReplacing] = createSignal<{ from: string; to: string } | null>(null);
-  const [editing, setEditing] = createSignal<{ ri: number; side: Side } | null>(null);
+  const [editing, setEditing] = createSignal<{ ri: number; side: Side; initial?: string; caret?: number } | null>(null);
   const [showRules, setShowRules] = createSignal(false);
   const [editAll, setEditAll] = createSignal<Side | null>(null);
   const [backup, setBackup] = createSignal(settings.backupOnSave);
@@ -139,7 +159,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
   const [message, setMessage] = createSignal("");
   // `b` is each side's disk baseline id when the entry was taken: undoing or redoing across a load
   // or save leaves text that differs from the file, so that side is dirty whatever `d` says.
-  const history: { l: string[]; r: string[]; d: [boolean, boolean]; b: [number, number] }[] = [];
+  const history: { l: string[]; r: string[]; d: [boolean, boolean]; b: [number, number]; e?: [boolean[], boolean[]] }[] = [];
   const future: typeof history = [];
   let baseSeq = 0;
   let base: [number, number] = [0, 0];
@@ -150,31 +170,42 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
   const [findCase, setFindCase] = createSignal(false);
+  const [findRegex, setFindRegex] = createSignal(false);
+  const [replaceOpen, setReplaceOpen] = createSignal(false);
+  const [replaceText, setReplaceText] = createSignal("");
+  /** View › Syntax Highlighting (per tab, defaulting to the program option). */
+  const [syntax, setSyntax] = createSignal((tab().options.syntaxHighlight as boolean | undefined) ?? settings.syntaxHighlight);
+  const [detailsMode, setDetailsMode] = createSignal<DetailsMode>((tab().options.detailsMode as DetailsMode | undefined) ?? "text");
+  const [showFormat, setShowFormat] = createSignal(false);
+  /** Bookmarked lines, as "side:line". */
+  const [bookmarks, setBookmarks] = createSignal<Set<string>>(new Set());
+  /** Lines changed since the side was loaded or saved (Next/Previous Edit). */
+  const [edited, setEdited] = createSignal<[boolean[], boolean[]]>([[], []]);
+  /** Session › File Format: the chosen format name ("" picks one by file name). */
+  const formatName = () => (tab().options.format as string | undefined) ?? "";
+  const format = createMemo<FileFormat | undefined>(() => textFormatFor([tab().paths[0] ?? "", tab().paths[1] ?? ""], formatName() || undefined));
+  /** Session Settings › Format › Encoding per side ("" detects it). */
+  const encodings = () => (tab().options.encodings as [string, string] | undefined) ?? ["", ""];
   let findInput: HTMLInputElement | undefined;
 
   let paneL!: HTMLDivElement;
   let paneR!: HTMLDivElement;
-  let rulerL!: HTMLDivElement;
-  let rulerR!: HTMLDivElement;
+  /** Character offset of the last plain click, so typing inserts where the user clicked. */
+  let caretHint: { ri: number; side: Side; offset: number | undefined } | null = null;
   const vp = useViewport(() => paneL);
-  const wordWrap = () => (tab().options.wordWrap as boolean | undefined) ?? settings.textWordWrap;
-  const toggleWordWrap = () => updateTab(tab().id, { options: { ...tab().options, wordWrap: !wordWrap() } });
-  const metrics = [useWrapMetrics(() => rulerL), useWrapMetrics(() => rulerR)];
-  const wrapOf = (s: Side) =>
-    createMemo(() => {
-      const m = metrics[s];
-      return wrapper(wordWrap() && m.cols() ? { cols: m.cols(), tabSize: settings.tabSize, font: m.font(), charW: m.charW() } : null);
-    });
-  const wraps = [wrapOf(0), wrapOf(1)];
-  // Turning wrap on narrows the panes to the window; measure now so the first layout is final.
-  createEffect(on(wordWrap, (on) => on && metrics.forEach((m) => m.refresh()), { defer: true }));
   let overview!: HTMLDivElement;
   const mapViewport = useViewport(() => overview);
 
   const lines = (s: Side) => (s === 0 ? L() : R());
   const setLines = (s: Side, v: string[]) => (s === 0 ? setL(v) : setR(v));
-  const readOnly = (s: Side) => !!tab().readOnly?.[s] || !!meta()[s]?.readOnly;
+  const readOnly = (s: Side) => !!tab().readOnly?.[s] || !!meta()[s]?.readOnly || (!!format()?.convert?.disableEditing && !!format()?.convert?.load);
   const loadSeq: [number, number] = [0, 0];
+  const isBinary = () => !!(meta()[0]?.binary || meta()[1]?.binary);
+  /** "Compare as text anyway" was chosen for the binary files now loaded. */
+  const [textAnyway, setTextAnyway] = createSignal(false);
+  /** Large binary files aren't diffed as text until asked: it can take minutes and shows nothing useful. */
+  const binaryHeld = () => isBinary() && !textAnyway() && (meta()[0]?.size ?? 0) + (meta()[1]?.size ?? 0) > BINARY_TEXT_LIMIT;
+  const bothArchives = () => !isEmbedded() && [0, 1].every((s) => isArchiveFile(tab().paths[s] ?? ""));
 
   async function loadSide(s: Side, path: string, content?: string[]) {
     const seq = ++loadSeq[s];
@@ -185,9 +216,10 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     let err = "";
     if (content) {
       setLines(s, content);
+      scanMaxCh(s);
     } else if (path) {
       try {
-        file = await api.loadText(path);
+        file = await convertOnLoad(path, encodings()[s], textFormatFor([path], formatName() || undefined));
       } catch (e) {
         err = errText(e);
       }
@@ -199,7 +231,13 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     // Update from the latest state after the await; both sides may load concurrently.
     batch(() => {
       setCuts([]);
-      if (!content) setLines(s, file?.lines ?? []);
+      // The old result describes the old file: drop it so the status says "Comparing…", not a stale verdict.
+      setResult(null);
+      setTextAnyway(false);
+      if (!content) {
+        setLines(s, file?.lines ?? []);
+        scanMaxCh(s);
+      }
       const m = [...meta()] as [TextFile | null, TextFile | null];
       m[s] = file;
       setMeta(m);
@@ -209,6 +247,8 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
       const d = [...dirty()] as [boolean, boolean];
       d[s] = false;
       setDirty(d);
+      clearEdited(s);
+      setBookmarks(new Set([...bookmarks()].filter((b) => !b.startsWith(`${s}:`))));
       newBase(s);
     });
     loadingSides--;
@@ -238,9 +278,23 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
           publish({ status: "error", error });
           return;
         }
-        const res = applyIgnored(await diffSegments(l, r, rules(), cuts()), l, r);
+        if (binaryHeld()) {
+          setResult(null);
+          return;
+        }
+        const fmt = format();
+        const withEols: Rules = {
+          ...rules(),
+          leftEol: meta()[0]?.eol,
+          rightEol: meta()[1]?.eol,
+          grammar: fmt?.grammar ?? [],
+          unimportantItems: rules().unimportantItems ?? fmt?.unimportant ?? [],
+          linesIndependent: !!fmt?.linesIndependent,
+          columnBased: !!fmt?.columnBased,
+        };
+        const res = applyIgnored(await diffSegments(l, r, withEols, cuts()), l, r);
         if (t === token) {
-          setResult(res);
+          setResultKeepingEditor(res);
           publish(textStatus(res));
           if (goFirst && res.hunks.length) {
             goFirst = false;
@@ -291,14 +345,24 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     await Promise.all([loadSide(0, lp, content?.[0] ?? undefined), loadSide(1, rp, content?.[1] ?? undefined)]);
     if (restore) {
       batch(() => {
-        if (restore[0]) setL(restore[0]);
-        if (restore[1]) setR(restore[1]);
+        if (restore[0]) { setL(restore[0]); scanMaxCh(0); }
+        if (restore[1]) { setR(restore[1]); scanMaxCh(1); }
         setDirty([!!restore[0], !!restore[1]]);
       });
     }
     recompute(true);
 
     if (lp || rp) void persistSession(tab());
+  });
+
+  onMount(() => {
+    // Selecting text with the mouse selects the lines it touches (see trackTextSelection).
+    document.addEventListener("selectionchange", trackTextSelection);
+    document.addEventListener("keydown", typeToEdit);
+    onCleanup(() => {
+      document.removeEventListener("selectionchange", trackTextSelection);
+      document.removeEventListener("keydown", typeToEdit);
+    });
   });
 
   if (isEmbedded()) {
@@ -343,6 +407,25 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     recompute();
   }, { defer: true }));
   createEffect(on(ignoreUnimportant, (v) => updateTab(tab().id, { options: { ...tab().options, ignoreUnimportant: v } }), { defer: true }));
+  createEffect(on(wrap, (v) => updateTab(tab().id, { options: { ...tab().options, wordWrap: v } }), { defer: true }));
+  createEffect(on([syntax, detailsMode], ([sx, dm]) => updateTab(tab().id, { options: { ...tab().options, syntaxHighlight: sx, detailsMode: dm } }), { defer: true }));
+  createEffect(on(format, () => recompute(), { defer: true }));
+
+  /** Syntax tokens of each side's lines, when highlighting is on and the format has a grammar. */
+  const tokens = createMemo<[Token[][] | null, Token[][] | null]>(() => {
+    const g = format()?.grammar;
+    if (!syntax() || !g?.length) return [null, null];
+    const ind = !!format()?.linesIndependent;
+    return [tokenizeLines(L(), g, ind), tokenizeLines(R(), g, ind)];
+  });
+  const tokensOf = (s: Side, line: number | undefined) => (line === undefined ? undefined : tokens()[s]?.[line]);
+  createEffect(on(showWs, (v) => updateTab(tab().id, { options: { ...tab().options, visibleWhitespace: v } }), { defer: true }));
+  /** The end-of-line marker for line `i` of side `s`, or "" for a last line without a line break. */
+  const eolMark = (s: Side, i: number) => {
+    const m = meta()[s];
+    if (i === lines(s).length - 1 && m && !m.finalNewline) return "";
+    return !m?.eol || m.eol === "Mixed" ? "¶" : m.eol;
+  };
   createEffect(() => updateTab(tab().id, { dirty: dirty()[0] || dirty()[1] }));
 
   // Effective kind of a row given the "ignore unimportant" toggle.
@@ -391,20 +474,53 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
       return hunkActive(index) && end > start ? [{ index, start, end, important: hunk.important }] : [];
     });
   });
-  /** Row heights in visual lines; an aligned row is as tall as its longer wrapped side. */
+
+  /** Gutter + line number chrome ahead of the text, matching the .tpane-inner width calc. */
+  const CHROME_PX = 82;
+  /** Columns of text that fit in a pane while wrapped; 0 keeps the unwrapped layout. */
+  const wrapCols = createMemo(() => {
+    if (!wrap() || !paneL) return 0;
+    // Track font settings so a font change re-measures and re-wraps.
+    void settings.editorFont;
+    void editorRowHeight();
+    const cs = getComputedStyle(paneL);
+    const font = cs.font || `${cs.fontSize} ${cs.fontFamily}`;
+    return Math.max(8, Math.floor((vp.width() - CHROME_PX) / monoCharWidth(font)));
+  });
+  /** Per-visible-row heights and offsets when wrapped; null keeps the uniform-height layout. */
   const layout = createMemo(() => {
+    const cols = wrapCols();
     const vis = visible();
     const res = result();
-    if (!wordWrap() || !res) return fixedLayout(vis.length);
-    const [wl, wr] = [wraps[0](), wraps[1]()];
+    if (!cols || !res) return null;
+    const rowH = editorRowHeight();
+    const tabW = settings.tabSize || 4;
     const [l, r] = [L(), R()];
-    return rowLayout(vis.length, (vi) => {
-      const row = res.rows[vis[vi]];
-      return Math.max(row.l === undefined ? 1 : wl(l[row.l]).length, row.r === undefined ? 1 : wr(r[row.r]).length);
-    });
+    const heights: number[] = new Array(vis.length);
+    const offsets: number[] = new Array(vis.length + 1);
+    let total = 0;
+    for (let i = 0; i < vis.length; i++) {
+      const row = res.rows[vis[i]];
+      // Both sides share the taller segment count so aligned rows keep matching heights.
+      const n = Math.max(
+        row.l !== undefined ? wrapCount(l[row.l] ?? "", cols, tabW) : 1,
+        row.r !== undefined ? wrapCount(r[row.r] ?? "", cols, tabW) : 1,
+      );
+      heights[i] = n * rowH;
+      offsets[i] = total;
+      total += heights[i];
+    }
+    offsets[vis.length] = total;
+    return { heights, offsets, total };
   });
-  const rowTop = (vi: number) => layout().top(vi) * editorRowHeight();
-  const contentHeight = () => Math.max(vp.height(), layout().total * editorRowHeight());
+  const rowTop = (vi: number) => layout()?.offsets[vi] ?? vi * editorRowHeight();
+  const rowHeight = (vi: number) => layout()?.heights[vi] ?? editorRowHeight();
+  /** Visible row index at a scroll position. */
+  const rowAtScroll = (top: number) => {
+    const lay = layout();
+    return lay ? Math.max(0, lowerBound(lay.offsets, top + 1) - 1) : Math.floor(top / editorRowHeight());
+  };
+  const contentHeight = () => Math.max(vp.height(), layout()?.total ?? visible().length * editorRowHeight());
   const maxScroll = () => Math.max(0, contentHeight() - vp.height());
   const overviewArea = createMemo(() => {
     const track = mapViewport.height();
@@ -413,56 +529,56 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     return { top: maxScroll() ? scroll / maxScroll() * (track - height) : 0, height };
   });
 
-  /**
-   * Row at the top of the panes and how many visual lines into it. Wrapped rows change height when
-   * the panes resize or wrapping toggles, so that row is kept in place instead of the pixel offset.
-   */
-  let anchor = { ri: -1, off: 0 };
-  const setAnchor = (top: number) => {
-    const lay = layout();
-    const line = top / editorRowHeight();
-    const vi = lay.at(Math.floor(line));
-    anchor = { ri: visible()[vi] ?? -1, off: line - lay.top(vi) };
-  };
-  let wasWrapped = wordWrap();
-  createEffect(on([layout, vp.height, editorRowHeight], () => {
-    const keep = wordWrap() || wasWrapped;
-    wasWrapped = wordWrap();
-    const a = anchor;
+  createEffect(on([visible, vp.height, editorRowHeight, layout], () => {
     queueMicrotask(() => {
-      if (!paneL?.isConnected || !paneR?.isConnected || paneL.clientHeight <= 0) return;
-      const vis = visible();
-      const vi = keep && a.ri >= 0 ? lowerBound(vis, a.ri) : -1;
-      if (vi >= 0 && vis[vi] === a.ri) scrollPanes((layout().top(vi) + Math.min(a.off, layout().lines(vi))) * editorRowHeight());
-      else scrollPanes(paneL.scrollTop);
+      if (paneL?.isConnected && paneR?.isConnected && paneL.clientHeight > 0) scrollPanes(paneL.scrollTop);
     });
   }));
 
   const windowRows = createMemo(() => {
     const vis = visible();
-    const { start, end } = layoutRange(layout(), vis.length, vp.scrollTop(), vp.height(), editorRowHeight());
+    const lay = layout();
+    let start: number, end: number;
+    if (lay) {
+      start = Math.max(0, rowAtScroll(vp.scrollTop()) - 12);
+      end = Math.min(vis.length, lowerBound(lay.offsets, vp.scrollTop() + vp.height()) + 12);
+    } else ({ start, end } = vp.range(vis.length));
     const items: { vi: number; ri: number }[] = [];
     for (let i = start; i < end; i++) items.push({ vi: i, ri: vis[i] });
     return items;
   });
 
-  const maxCh = (s: Side) => createMemo(() => lines(s).reduce((m, l) => Math.max(m, l.length), 0));
-  const maxL = maxCh(0);
-  const maxR = maxCh(1);
+  // Longest line per side, used only to size the unwrapped pane. Track it incrementally so
+  // editing one line does not rescan the whole file.
+  const [maxL, setMaxL] = createSignal(0);
+  const [maxR, setMaxR] = createSignal(0);
+  const setMaxCh = (s: Side, n: number) => (s === 0 ? setMaxL(n) : setMaxR(n));
+  const scanMaxCh = (s: Side) => {
+    let m = 0;
+    for (const line of lines(s)) if (line.length > m) m = line.length;
+    setMaxCh(s, m);
+  };
 
-  let syncing = false;
+  // Scroll events emitted by a pane we just synced carry the value we wrote. Keep
+  // every written position as an echo until its event arrives, even if other events
+  // come first: a late echo must not pull both panes back to a stale position.
+  const echoes = new Map<HTMLDivElement, { top: number; left: number }[]>();
   const onScroll = (src: HTMLDivElement, dst: HTMLDivElement) => {
-    if (syncing) {
-      syncing = false;
+    const pending = echoes.get(src) ?? [];
+    const at = pending.findIndex((p) => p.top === src.scrollTop && p.left === src.scrollLeft);
+    if (at >= 0) {
+      pending.splice(at, 1);
       return;
     }
     if (dst.scrollTop !== src.scrollTop || dst.scrollLeft !== src.scrollLeft) {
-      syncing = true;
+      const queued = echoes.get(dst) ?? [];
+      queued.push({ top: src.scrollTop, left: src.scrollLeft });
+      if (queued.length > 8) queued.shift();
+      echoes.set(dst, queued);
       dst.scrollTop = src.scrollTop;
       dst.scrollLeft = src.scrollLeft;
     }
-    vp.setScrollTop(src.scrollTop);
-    setAnchor(src.scrollTop);
+    vp.onScrollTop(src.scrollTop);
   };
 
   function scrollPanes(top: number) {
@@ -470,7 +586,6 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     paneL.scrollTop = clamped;
     paneR.scrollTop = clamped;
     vp.setScrollTop(paneL.scrollTop);
-    setAnchor(paneL.scrollTop);
   }
 
   function jumpOverview(event: MouseEvent) {
@@ -483,6 +598,13 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
   }
 
   function overviewKey(event: KeyboardEvent) {
+    // The map has no side-specific selection, so consume Ctrl+A instead of forwarding it to a text pane.
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      event.stopPropagation();
+      window.getSelection()?.removeAllRanges();
+      return;
+    }
     let target: number;
     switch (event.key) {
       case "ArrowUp": target = vp.scrollTop() - editorRowHeight(); break;
@@ -503,6 +625,16 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     scrollPanes(rowTop(vi) - vp.height() / 3);
   }
 
+  /** "Word Wrap": keeps the topmost visible row in view across the layout change. */
+  function toggleWrap() {
+    const vis = visible();
+    const ri = vis[Math.min(rowAtScroll(paneL.scrollTop), vis.length - 1)] ?? -1;
+    setWrap(!wrap());
+    queueMicrotask(() => {
+      if (ri >= 0) scrollPanes(rowTop(lowerBound(visible(), ri)));
+    });
+  }
+
   function goHunk(h: number) {
     const res = result();
     if (!res || h < 0 || h >= res.hunks.length) return;
@@ -519,7 +651,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     if (h < 0) {
       // Start from the current scroll position.
       const vis = visible();
-      const vi = layout().at(Math.floor(vp.scrollTop() / editorRowHeight()));
+      const vi = rowAtScroll(vp.scrollTop());
       const ri = vis[Math.min(vi, vis.length - 1)] ?? 0;
       h = dir === 1 ? -1 : res.hunks.length;
       for (let i = 0; i < res.hunks.length; i++) {
@@ -546,20 +678,26 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
   }
 
   function snapshot() {
-    history.push({ l: L(), r: R(), d: dirty(), b: base });
+    history.push({ l: L(), r: R(), d: dirty(), b: base, e: edited() });
     if (history.length > 200) history.shift();
     future.length = 0;
   }
   function restore(from: typeof history, to: typeof history) {
     const s = from.pop();
     if (!s) return;
-    to.push({ l: L(), r: R(), d: dirty(), b: base });
+    to.push({ l: L(), r: R(), d: dirty(), b: base, e: edited() });
+    applySnapshot(s);
+    recompute();
+  }
+  function applySnapshot(s: (typeof history)[number]) {
     batch(() => {
       setL(s.l);
       setR(s.r);
+      if (s.e) setEdited(s.e);
+      setMaxL(s.l.reduce((m, l) => Math.max(m, l.length), 0));
+      setMaxR(s.r.reduce((m, l) => Math.max(m, l.length), 0));
       setDirty([s.d[0] || s.b[0] !== base[0], s.d[1] || s.b[1] !== base[1]]);
     });
-    recompute();
   }
   const undo = () => restore(history, future);
   const redo = () => restore(future, history);
@@ -586,7 +724,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     const r = selRow();
     const a = selAnchor();
     if (r < 0) return [0, -1];
-    return a < 0 ? [r, r] : [Math.min(a, r), Math.max(a, r)];
+    return a < 0 ? [r, r] : [Math.min(a, r), Math.min(Math.max(a, r), (result()?.rows.length ?? 1) - 1)];
   };
   const hasLineSel = () => selAnchor() >= 0 && selRow() >= 0;
   /** The dragged text selection, unless the row selection was changed since. */
@@ -613,22 +751,142 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
   }
   const curHunk = () => (cur() >= 0 ? cur() : result()?.rows[selRow()]?.h ?? -1);
 
+  /** Row a DOM node belongs to, when it is rendered inside one of the two panes. */
+  function rowAt(node: Node | null): { side: Side; ri: number } | null {
+    const el = node instanceof Element ? node : (node?.parentElement ?? null);
+    const row = el?.closest<HTMLElement>(".trow");
+    const pane = row?.closest<HTMLElement>(".tpane");
+    const ri = Number(row?.dataset.ri);
+    if (!row || !pane || (pane !== paneL && pane !== paneR) || !Number.isFinite(ri)) return null;
+    return { side: pane === paneL ? 0 : 1, ri };
+  }
+
+  /**
+   * Text selected with the mouse also selects the lines it touches, so the gutter
+   * arrows and Copy to Left/Right act on that selection instead of the whole
+   * difference section. A selection crossing the divider has no side to copy from.
+   */
+  function trackTextSelection() {
+    // Every tab keeps this listener registered, so ignore events for other views.
+    if (!props.active) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    // Bail before walking the DOM for selections outside this view (e.g. in a text input).
+    if (!paneL?.contains(range.startContainer) && !paneR?.contains(range.startContainer)) return;
+    const start = rowAt(range.startContainer);
+    const end = rowAt(range.endContainer);
+    if (!start || !end || start.side !== end.side) return;
+    const [a, b] = start.ri <= end.ri ? [start.ri, end.ri] : [end.ri, start.ri];
+    if (selSide() === start.side && selAnchor() === a && selRow() === b) return;
+    batch(() => {
+      setSelSide(start.side);
+      setSelAnchor(a);
+      setSelRow(b);
+      setCur(result()?.rows[b]?.h ?? -1);
+    });
+  }
+
+  /** Character offset in a row's line at the pointer position, so edits start where the user clicked. */
+  function caretOffsetAt(e: MouseEvent, rowEl: HTMLElement, s: Side, li: number | undefined): number | undefined {
+    const tx = rowEl.querySelector(".tx");
+    const range = document.caretRangeFromPoint?.(e.clientX, e.clientY);
+    if (!tx || !range || !tx.contains(range.startContainer)) return undefined;
+    let acc = 0;
+    let off: number | undefined;
+    const walker = document.createTreeWalker(tx, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (n === range.startContainer) {
+        off = acc + range.startOffset;
+        break;
+      }
+      acc += n.textContent?.length ?? 0;
+    }
+    if (off === undefined) return undefined;
+    const text = li !== undefined ? lines(s)[li] ?? "" : "";
+    // Wrapped segments render tabs expanded to spaces; map back to the raw line.
+    if (wrap() && text.includes("\t")) {
+      const { expOfOrig } = expandTabs(text, settings.tabSize || 4);
+      let i = 0;
+      while (i < text.length && expOfOrig![i + 1] <= off) i++;
+      return i;
+    }
+    return Math.min(off, text.length);
+  }
+
+  /** Typing with a caret line starts editing it right away, inserting the character at the click point. */
+  function typeToEdit(e: KeyboardEvent) {
+    if (!props.active || e.defaultPrevented || e.isComposing || editing()) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
+    // A user-defined plain-key shortcut still wins over type-to-edit.
+    if (dispatchKey(e, tab().id)) return;
+    const t = e.target as HTMLElement | null;
+    // Keep native keyboard behavior for controls; Space on a toolbar button must not edit the caret line.
+    if (t?.closest("input, textarea, select, button, a, [contenteditable], [role='button']")) return;
+    if (document.querySelector(".modal-backdrop, .ctx-menu")) return;
+    const s = selSide();
+    const ri = selRow();
+    const row = result()?.rows[ri];
+    if (!row || hasLineSel() || readOnly(s)) return;
+    const li = row[keyOf(s)];
+    const text = li !== undefined ? lines(s)[li] ?? "" : "";
+    const hint = caretHint && caretHint.ri === ri && caretHint.side === s ? caretHint : null;
+    const at = Math.min(hint?.offset ?? text.length, text.length);
+    e.preventDefault();
+    const initial = text.slice(0, at) + e.key + text.slice(at);
+    setEditing({ ri, side: s, initial, caret: at + 1 });
+    scheduleLive(initial);
+  }
+
   /** Replaces a side's lines, keeping manual alignment points in place. */
   function editLines(s: Side, next: string[]) {
     const prev = lines(s);
+    let a = 0;
+    while (a < prev.length && a < next.length && prev[a] === next[a]) a++;
+    let e = 0;
+    while (e < prev.length - a && e < next.length - a && prev[prev.length - 1 - e] === next[next.length - 1 - e]) e++;
     if (cuts().length) {
-      let a = 0;
-      while (a < prev.length && a < next.length && prev[a] === next[a]) a++;
-      let e = 0;
-      while (e < prev.length - a && e < next.length - a && prev[prev.length - 1 - e] === next[next.length - 1 - e]) e++;
       const delEnd = prev.length - e;
       const delta = next.length - prev.length;
       const k = keyOf(s);
       setCuts(cuts().map((c) => ({ ...c, [k]: c[k] <= a ? c[k] : c[k] >= delEnd ? c[k] + delta : a })));
     }
+    // Only the changed middle can grow the maximum; it can shrink only when a longest
+    // line was replaced. Keep the old maximum when that did not happen, and otherwise
+    // scan the unchanged prefix/suffix to find the new one — no full-file pass per edit.
+    const current = (s === 0 ? maxL : maxR)();
+    let removedLongest = false;
+    for (let i = a; i < prev.length - e; i++) if (prev[i].length === current) removedLongest = true;
+    let m = removedLongest ? 0 : current;
+    for (let i = 0; i < a; i++) if (prev[i].length > m) m = prev[i].length;
+    for (let i = next.length - e; i < next.length; i++) if (next[i].length > m) m = next[i].length;
+    for (let i = a; i < next.length - e; i++) if (next[i].length > m) m = next[i].length;
+    setMaxCh(s, m);
     setLines(s, next);
     markDirty(s);
+    trackEdit(s, prev, next, a, e);
   }
+  /**
+   * Marks the changed lines [a, next.length - e) as edited (only those that differ when the line count is
+   * unchanged) and moves the edit flags and bookmarks of later lines.
+   */
+  function trackEdit(s: Side, prev: readonly string[], next: readonly string[], a: number, e: number) {
+    const delEnd = prev.length - e;
+    const mid = next.length - e - a;
+    const shift = next.length - prev.length;
+    const flags = edited()[s];
+    const midFlags = Array.from({ length: Math.max(0, mid) }, (_, i) => (shift === 0 ? next[a + i] !== prev[a + i] || !!flags[a + i] : true));
+    const nextFlags = [...flags.slice(0, a), ...midFlags, ...flags.slice(delEnd)];
+    setEdited(s === 0 ? [nextFlags, edited()[1]] : [edited()[0], nextFlags]);
+    if (!bookmarks().size) return;
+    setBookmarks(new Set([...bookmarks()].flatMap((b) => {
+      const [bs, bl] = b.split(":").map(Number);
+      if (bs !== s || bl < a) return [b];
+      if (bl >= delEnd) return [`${bs}:${bl + shift}`];
+      return bl < a + mid ? [b] : [];
+    })));
+  }
+  const clearEdited = (s: Side) => setEdited(s === 0 ? [[], edited()[1]] : [edited()[0], []]);
 
   /** Copies rows `a..b` (inclusive) from the other side to side `to`. */
   function copyRows(to: Side, a: number, b: number) {
@@ -742,23 +1000,156 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     copyRows(to, hk.start, hk.end - 1);
   }
 
-  function commitEdit(text: string) {
+  /** Ends in-place editing, keeping the text; returns whether the side changed (and is being recompared). */
+  function commitEdit(text: string): boolean {
     const ed = editing();
     setEditing(null);
+    clearTimeout(liveTimer);
+    const lv = live;
+    live = null;
     const res = result();
-    if (!ed || !res) return;
+    if (!ed || !res) return false;
     const row = res.rows[ed.ri];
     const key = ed.side === 0 ? "l" : "r";
+    if (lv && lv.side === ed.side && row[key] === lv.line && !/[\r\n]/.test(text)) {
+      // Typing already applied the line (live preview): keep its undo entry, or drop it when the
+      // line ends up unchanged.
+      if (text === lv.orig) {
+        dropLiveSnapshot();
+        return false;
+      }
+      if (lines(ed.side)[lv.line] !== text) {
+        const arr = [...lines(ed.side)];
+        arr[lv.line] = text;
+        editLines(ed.side, arr);
+      }
+      recompute(true);
+      return true;
+    }
+    if (lv) dropLiveSnapshot();
     const arr = [...lines(ed.side)];
     const newLines = text.split(/\r\n|\n|\r/);
     snapshot();
     if (row[key] !== undefined) {
-      if (arr[row[key]!] === text) return void history.pop();
+      if (arr[row[key]!] === text) return void history.pop(), false;
       arr.splice(row[key]!, 1, ...newLines);
     } else arr.splice(insertionPoint(ed.side, ed.ri), 0, ...newLines);
     editLines(ed.side, arr);
     recompute(true);
+    return true;
   }
+
+  /**
+   * Live preview of the line being edited: typing replaces the line and recompares after a short pause,
+   * so the diff colours follow the edit. One undo entry covers the whole edit; Escape reverts it.
+   */
+  let live: { side: Side; line: number; orig: string } | null = null;
+  let liveTimer: number | undefined;
+  /** The open line editor, so a recompare can carry its text and cursor to the line's new row. */
+  let editInput: HTMLInputElement | undefined;
+  /** Set while a recompare moves the editor to another row: the old input's blur is not a commit. */
+  let movingEditor = false;
+  onCleanup(() => clearTimeout(liveTimer));
+
+  function scheduleLive(text: string) {
+    clearTimeout(liveTimer);
+    liveTimer = window.setTimeout(() => applyLive(text), 150);
+  }
+  function applyLive(text: string) {
+    const ed = editing();
+    if (!ed) return;
+    const line = result()?.rows[ed.ri]?.[keyOf(ed.side)];
+    // A gap row has no line to replace; it is inserted when the edit ends.
+    if (line === undefined || /[\r\n]/.test(text)) return;
+    if (live && (live.side !== ed.side || live.line !== line)) return;
+    const cur = lines(ed.side)[line] ?? "";
+    if (cur === text) return;
+    if (!live) {
+      live = { side: ed.side, line, orig: cur };
+      snapshot();
+    }
+    const arr = [...lines(ed.side)];
+    arr[line] = text;
+    editLines(ed.side, arr);
+    recompute(true);
+  }
+  /** Reverts a live-previewed edit to the state before it, without a redo entry. */
+  function dropLiveSnapshot() {
+    const s = history.pop();
+    if (s) applySnapshot(s);
+    recompute(true);
+  }
+  /** Escape in the line editor: closes it and puts back the line as it was before the edit. */
+  function cancelEdit() {
+    clearTimeout(liveTimer);
+    const lv = live;
+    live = null;
+    setEditing(null);
+    if (lv) dropLiveSnapshot();
+  }
+  /** Sets a new comparison result, moving an open line editor to the row that now shows its line. */
+  function setResultKeepingEditor(res: DiffResult) {
+    const ed = editing();
+    const line = ed ? result()?.rows[ed.ri]?.[keyOf(ed.side)] : undefined;
+    if (!ed || line === undefined) return void setResult(res);
+    const ri = res.rows.findIndex((r) => r[keyOf(ed.side)] === line);
+    if (ri < 0) {
+      setResult(res);
+      return void setEditing(null);
+    }
+    if (ri === ed.ri) return void setResult(res);
+    const input = editInput;
+    movingEditor = true;
+    try {
+      batch(() => {
+        setResult(res);
+        setSelRow(ri);
+        setEditing({ ri, side: ed.side, initial: input?.value ?? ed.initial, caret: input?.selectionStart ?? ed.caret });
+      });
+    } finally {
+      movingEditor = false;
+    }
+  }
+
+  /** Whether a key pressed in the line editor is an app shortcut rather than text editing. */
+  const isShortcut = (e: KeyboardEvent) =>
+    /^F\d+$/.test(e.key) || ((e.ctrlKey || e.metaKey || e.altKey) && !LINE_EDIT_KEYS.has(e.key.toLowerCase()));
+
+  /** Line to open in the editor once the comparison that follows an edit arrives (rows may realign). */
+  let pendingEdit: { side: Side; line: number; caret: number } | null = null;
+
+  /** Selects the row showing a side's line and opens it in the editor; false if that line is not shown. */
+  function editLine(side: Side, line: number, caret: number): boolean {
+    const key = side === 0 ? "l" : "r";
+    const ri = result()?.rows.findIndex((r) => r[key] === line) ?? -1;
+    if (ri < 0 || !visible().includes(ri)) return false;
+    selectRow(ri, side);
+    setEditing({ ri, side, caret });
+    return true;
+  }
+
+  /** Up/Down while editing: keeps the line and edits the line above or below at the same column. */
+  function editNeighbour(dir: 1 | -1, input: HTMLInputElement) {
+    const ed = editing();
+    if (!ed) return;
+    const line = result()?.rows[ed.ri]?.[ed.side === 0 ? "l" : "r"];
+    const caret = input.selectionStart ?? input.value.length;
+    const changed = commitEdit(input.value);
+    // A gap row has no line number: after keeping its text, just move the selection.
+    if (line === undefined) return moveSel(dir);
+    const target = line + dir;
+    if (target < 0 || target >= lines(ed.side).length) return;
+    if (changed) pendingEdit = { side: ed.side, line: target, caret };
+    else editLine(ed.side, target, caret);
+  }
+
+  createEffect(
+    on(result, () => {
+      const p = pendingEdit;
+      pendingEdit = null;
+      if (p) editLine(p.side, p.line, p.caret);
+    }, { defer: true }),
+  );
 
   /** Deletes the selected lines (or the caret line) on the selected side. */
   function deleteLine() {
@@ -806,7 +1197,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     const m = meta()[s];
     const savedLines = lines(s);
     try {
-      await api.saveText({
+      await convertOnSave(format(), {
         path,
         lines: savedLines,
         encoding: m?.encoding ?? "UTF-8",
@@ -820,6 +1211,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
       const d = [...dirty()] as [boolean, boolean];
       d[s] = lines(s) !== savedLines;
       setDirty(d);
+      if (!d[s]) clearEdited(s);
       newBase(s);
       setMessage(`Saved ${path}`);
       if (path === tab().paths[s]) recompute(true);
@@ -855,6 +1247,13 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     void persistSession(tab());
   }
 
+  /** Reloads the sides after an encoding change, unless one has unsaved edits. */
+  async function reloadEncodings() {
+    if (dirty()[0] || dirty()[1]) return setMessage("Save or reload the files to read them with the new encoding.");
+    await Promise.all([loadSide(0, tab().paths[0] ?? ""), loadSide(1, tab().paths[1] ?? "")]);
+    recompute(true);
+  }
+
   async function reload() {
     if ((dirty()[0] || dirty()[1]) && !(await ask("Reload from disk and discard unsaved changes?", { kind: "warning" }))) return;
     await Promise.all([loadSide(0, tab().paths[0] ?? ""), loadSide(1, tab().paths[1] ?? "")]);
@@ -867,13 +1266,16 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
         r = R();
       setL(r);
       setR(l);
+      const ml = maxL(), mr = maxR();
+      setMaxL(mr);
+      setMaxR(ml);
       setMeta([meta()[1], meta()[0]]);
       setDirty([dirty()[1], dirty()[0]]);
       base = [base[1], base[0]];
       setErrors([errors()[1], errors()[0]]);
       setCuts(cuts().map((c) => ({ l: c.r, r: c.l })));
       setAlignFrom(null);
-      updateTab(tab().id, { paths: [tab().paths[1] ?? "", tab().paths[0] ?? ""], titles: [tab().titles[1] ?? null, tab().titles[0] ?? null] });
+      updateTab(tab().id, { paths: [tab().paths[1] ?? "", tab().paths[0] ?? ""], titles: [tab().titles?.[1] ?? null, tab().titles?.[0] ?? null] });
     });
     recompute(true);
   }
@@ -890,7 +1292,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     if (!visible().includes(ri)) setFilter("all");
     const vi = lowerBound(visible(), ri);
     const top = rowTop(vi);
-    if (top < paneL.scrollTop || top > paneL.scrollTop + vp.height() - editorRowHeight() * 2) scrollToRow(ri);
+    if (top < paneL.scrollTop || top > paneL.scrollTop + vp.height() - rowHeight(vi) - editorRowHeight()) scrollToRow(ri);
   }
 
   /** Up/Down (Shift extends the line selection). */
@@ -914,12 +1316,21 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     }
   }
 
+  /** Whether a line contains the find text (or matches the regular expression); a message when invalid. */
+  function findMatcher(): ((t: string) => boolean) | string {
+    const pat = searchPattern(findQuery(), findCase(), findRegex());
+    if (typeof pat === "string") return pat;
+    return (t: string) => {
+      pat.lastIndex = 0;
+      return pat.test(t);
+    };
+  }
   function find(dir: 1 | -1) {
     const q = findQuery();
     const res = result();
     if (!q || !res) return setFindOpen(true);
-    const norm = (t: string) => (findCase() ? t : t.toLowerCase());
-    const needle = norm(q);
+    const matcher = findMatcher();
+    if (typeof matcher === "string") return setMessage(matcher);
     const n = res.rows.length;
     // Search order: left then right within a row.
     const pos = selRow() < 0 ? (dir === 1 ? -1 : n) : selRow();
@@ -931,13 +1342,98 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
         if (step === 0 && si <= startSideIdx) continue;
         const side = sides[si];
         const idx = res.rows[ri][side === 0 ? "l" : "r"];
-        if (idx !== undefined && norm(lines(side)[idx] ?? "").includes(needle)) {
+        if (idx !== undefined && matcher(lines(side)[idx] ?? "")) {
           setMessage("");
           return selectRow(ri, side);
         }
       }
     }
     setMessage(`“${q}” not found.`);
+  }
+
+  /** Replacement text: `$1`… refer to groups of a regular expression; plain text is taken literally. */
+  const replaceWith = () => (findRegex() ? replaceText() : replaceText().replaceAll("$", "$$$$"));
+  /** Replace: replaces the matches on the current line of the selected side, then finds the next one. */
+  function replaceCurrent() {
+    const s = selSide();
+    const li = result()?.rows[selRow()]?.[keyOf(s)];
+    const pat = searchPattern(findQuery(), findCase(), findRegex());
+    if (typeof pat === "string") return setMessage(pat);
+    if (!findQuery()) return;
+    if (li === undefined || readOnly(s)) return find(1);
+    const line = lines(s)[li] ?? "";
+    const next = line.replace(pat, replaceWith());
+    if (next !== line) {
+      snapshot();
+      const arr = [...lines(s)];
+      arr[li] = next;
+      editLines(s, arr);
+      recompute(true);
+    }
+    find(1);
+  }
+
+  /** Replace All: every match on the selected side. */
+  function replaceAll() {
+    const pat = searchPattern(findQuery(), findCase(), findRegex());
+    if (typeof pat === "string") return setMessage(pat);
+    if (!findQuery()) return;
+    const s = selSide();
+    if (readOnly(s)) return setMessage("This side is read-only.");
+    const count = lines(s).reduce((n, l) => n + (l.match(pat)?.length ?? 0), 0);
+    if (!count) return setMessage(`“${findQuery()}” not found.`);
+    snapshot();
+    editLines(s, lines(s).map((l) => l.replace(pat, replaceWith())));
+    recompute(true);
+    setMessage(`Replaced ${count} match${count === 1 ? "" : "es"} on the ${s === 0 ? "left" : "right"} side.`);
+  }
+
+  /** Bookmark key of the caret line on the selected side. */
+  const caretMark = (): string | null => {
+    const li = result()?.rows[selRow()]?.[keyOf(selSide())];
+    return li === undefined ? null : `${selSide()}:${li}`;
+  };
+  function toggleBookmark() {
+    const k = caretMark();
+    if (!k) return setMessage("Select a line to bookmark.");
+    const next = new Set(bookmarks());
+    if (next.has(k)) next.delete(k);
+    else next.add(k);
+    setBookmarks(next);
+  }
+  const rowMarked = (ri: number) => {
+    const row = result()?.rows[ri];
+    const b = bookmarks();
+    return !!row && ((row.l !== undefined && b.has(`0:${row.l}`)) || (row.r !== undefined && b.has(`1:${row.r}`)));
+  };
+  const rowEdited = (ri: number) => {
+    const row = result()?.rows[ri];
+    const [el, er] = edited();
+    return !!row && ((row.l !== undefined && !!el[row.l]) || (row.r !== undefined && !!er[row.r]));
+  };
+  /** Moves to the next/previous row passing `test`, wrapping around; `what` names it in messages. */
+  function goRow(dir: 1 | -1, test: (ri: number) => boolean, what: string) {
+    const n = result()?.rows.length ?? 0;
+    if (!n) return;
+    const before = dir === 1 ? -1 : n;
+    const from = selRow() < 0 ? before : selRow();
+    const k = Array.from({ length: n }, (_, i) => i + 1).find((step) => test((((from + dir * step) % n) + n) % n));
+    if (k === undefined) return setMessage(`No ${what}s.`);
+    const ri = (((from + dir * k) % n) + n) % n;
+    const wrapped = dir === 1 ? ri <= from : ri >= from;
+    setMessage(wrapped ? `Wrapped around to the ${dir === 1 ? "first" : "last"} ${what}.` : "");
+    selectRow(ri, selSide());
+  }
+  async function goToBookmark() {
+    const list = [...bookmarks()].map((b) => b.split(":").map(Number)).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    if (!list.length) return setMessage("There are no bookmarks.");
+    const names = list.map(([bs, bl]) => `${bs === 0 ? "L" : "R"}${bl + 1}`);
+    const v = await promptText("Go To Bookmark", `Bookmark (${names.join(", ")}):`, names[0]);
+    const pick = names.indexOf((v ?? "").trim().toUpperCase());
+    if (pick < 0) return;
+    const [bs, bl] = list[pick];
+    const ri = result()?.rows.findIndex((r) => r[keyOf(bs as Side)] === bl) ?? -1;
+    if (ri >= 0) selectRow(ri, bs as Side);
   }
 
   async function goToLine() {
@@ -960,16 +1456,24 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
 
   const anyDirty = () => dirty()[0] || dirty()[1];
   const hasSel = () => selRow() >= 0;
-  /** Text selected with the mouse, or else the selected lines of the selected side. */
+  /** Mouse-selected text inside the active pane, or else the selected lines of that side. */
   function selectionText(): string {
-    const native = window.getSelection();
-    const t = native?.toString() ?? "";
     // Rows scrolled out of view are re-rendered, so a long drag is read from the tracked selection.
+    const native = window.getSelection();
     const drag = dragSel();
     const inPanes = !!native?.anchorNode && (paneL.contains(native.anchorNode) || paneR.contains(native.anchorNode));
-    if (drag && (!t || inPanes)) return dragSource(drag)?.text.join("\n") ?? "";
-    if (t) return t;
+    if (drag && (!native?.toString() || inPanes)) return dragSource(drag)?.text.join("\n") ?? "";
     const s = selSide();
+    const pane = s === 0 ? paneL : paneR;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.rangeCount) {
+      const range = sel.getRangeAt(0);
+      // A document-wide selection (e.g. Ctrl+A on the overview map) must not hijack Copy.
+      if (pane.contains(range.commonAncestorContainer)) {
+        const text = sel.toString();
+        if (text) return text;
+      }
+    }
     return selLines(s).map((i) => lines(s)[i] ?? "").join("\n");
   }
   async function copyText() {
@@ -1017,8 +1521,10 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     const ls = selLines(s);
     if (readOnly(s) || !ls.length) return;
     const arr = [...lines(s)];
-    const tabW = settings.tabSize || 4;
-    const unit = arr.some((x) => x.startsWith("\t")) ? "\t" : " ".repeat(tabW);
+    const tabW = format()?.tabSize || settings.tabSize || DEFAULT_TAB;
+    // The format's "insert spaces" choice wins; otherwise follow the file's existing indentation.
+    const useTabs = format()?.insertSpaces === undefined ? arr.some((x) => x.startsWith("\t")) : !format()!.insertSpaces;
+    const unit = useTabs ? "\t" : " ".repeat(tabW);
     let changed = false;
     for (const i of ls) {
       const before = arr[i];
@@ -1031,6 +1537,27 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     snapshot();
     editLines(s, arr);
     recompute(true);
+  }
+
+  const sideLineCount = (s: Side) => (s === 0 ? L() : R()).length;
+
+  /**
+   * "Select All": selects every line of the focused side, including lines hidden
+   * by a filter, by selecting the whole line range on that side.
+   */
+  function selectAll() {
+    const side = paneFocus.focused();
+    const count = sideLineCount(side);
+    if (!count) return;
+    batch(() => {
+      setSelSide(side);
+      setSelAnchor(0);
+      setSelRow((result()?.rows.length ?? 1) - 1);
+      setCur(-1);
+      setFilter("all");
+    });
+    // Copy uses the line selection; never leave a document-wide DOM selection behind.
+    window.getSelection()?.removeAllRanges();
   }
 
   /** "Select Section": selects every row of the current difference section. */
@@ -1165,7 +1692,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     s === 0 ? "copy-right" : "copy-left",
     s === 0 ? "copy-line-right" : "copy-line-left",
     "indent-inc", "indent-dec", "-",
-    "cut", "copy-text", "paste", "delete", "-",
+    "cut", "copy-text", "paste", "select-all", "delete", "-",
     "select-section", "compare-clipboard", "-",
     "ignored", "-",
     "open", "open-clipboard", "open-with",
@@ -1192,6 +1719,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
       info: { enabled: () => !!result(), lines: () => textInfo(result()!) },
     }),
     { id: "settings", menu: "Session", group: "session", label: "Session Settings (Rules)…", checked: showRules, run: () => setShowRules(!showRules()) },
+    { id: "format-settings", menu: "Session", group: "session", label: "Session Settings (Format & Importance)…", checked: showFormat, run: () => setShowFormat(!showFormat()) },
     { id: "swap", menu: "Session", group: "files", label: "Swap Sides", run: swap },
     { id: "reload", menu: "Session", group: "files", label: "Reload", keys: "F5", run: reload },
     { id: "recompare", menu: "Session", group: "files", label: "Recompare", keys: "Ctrl+F5", run: () => recompute(true) },
@@ -1225,6 +1753,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     { id: "paste", menu: "Edit", group: "clip", label: "Paste", keys: "Ctrl+V", enabled: () => !readOnly(selSide()), run: paste },
     { id: "delete", menu: "Edit", group: "clip", label: "Delete", keys: "Del", enabled: () => selLines(selSide()).length > 0 && !readOnly(selSide()) && !editing(), run: deleteLine },
     { id: "select-section", menu: "Edit", group: "sel", label: "Select Section", keys: "Ctrl+D", enabled: () => curHunk() >= 0, run: selectSection },
+    { id: "select-all", menu: "Edit", group: "sel", label: "Select All", keys: "Ctrl+A", enabled: () => sideLineCount(paneFocus.focused()) > 0, run: selectAll },
     { id: "compare-clipboard", menu: "Edit", group: "sel", label: "Compare Selection to Clipboard", enabled: () => hasLineSel(), run: compareToClipboard },
     { id: "align-with", menu: "Edit", group: "align", label: "Align With…", keys: "F7", caption: () => (alignFrom() ? "Align With" : "Align With…"), enabled: hasSel, run: alignWith },
     { id: "isolate", menu: "Edit", group: "align", label: "Isolate", enabled: () => hasLineSel() && selLines(selSide()).length > 0, run: isolate },
@@ -1247,21 +1776,36 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     { id: "ins-before", menu: "Edit", group: "line", label: "Insert Line Before", keys: "Shift+Ctrl+Enter", enabled: hasSel, run: () => insertLine(true) },
     { id: "edit-left", menu: "Edit", group: "text", label: "Edit Left as Text…", enabled: () => !readOnly(0), run: () => setEditAll(0) },
     { id: "edit-right", menu: "Edit", group: "text", label: "Edit Right as Text…", enabled: () => !readOnly(1), run: () => setEditAll(1) },
-    { id: "next-diff", menu: "Search", group: "diff", label: "Next Difference Section", keys: "Ctrl+N", altKeys: ["Shift+Ctrl+N"], run: () => nextHunk(1) },
-    { id: "prev-diff", menu: "Search", group: "diff", label: "Previous Difference Section", keys: "Ctrl+P", altKeys: ["Shift+Ctrl+P"], run: () => nextHunk(-1) },
+    { id: "next-diff", menu: "Search", group: "diff", label: "Next Difference Section", keys: "Ctrl+N", run: () => nextHunk(1) },
+    { id: "prev-diff", menu: "Search", group: "diff", label: "Previous Difference Section", keys: "Ctrl+P", run: () => nextHunk(-1) },
+    { id: "next-edit", menu: "Search", group: "edits", label: "Next Edit", keys: "Alt+Shift+Down", enabled: () => edited().some((e) => e.some(Boolean)), run: () => goRow(1, rowEdited, "edit") },
+    { id: "prev-edit", menu: "Search", group: "edits", label: "Previous Edit", keys: "Alt+Shift+Up", enabled: () => edited().some((e) => e.some(Boolean)), run: () => goRow(-1, rowEdited, "edit") },
+    { id: "next-rep", menu: "Search", group: "edits", label: "Next Replacement", enabled: () => !!result()?.rows.some((r) => r.p), run: () => goRow(1, (ri) => !!result()?.rows[ri]?.p, "replacement") },
+    { id: "prev-rep", menu: "Search", group: "edits", label: "Previous Replacement", enabled: () => !!result()?.rows.some((r) => r.p), run: () => goRow(-1, (ri) => !!result()?.rows[ri]?.p, "replacement") },
+    { id: "toggle-bookmark", menu: "Search", group: "bookmark", label: "Toggle Bookmark", keys: "Ctrl+F2", enabled: hasSel, run: toggleBookmark },
+    { id: "next-bookmark", menu: "Search", group: "bookmark", label: "Next Bookmark", keys: "Alt+PgDn", enabled: () => bookmarks().size > 0, run: () => goRow(1, rowMarked, "bookmark") },
+    { id: "prev-bookmark", menu: "Search", group: "bookmark", label: "Previous Bookmark", keys: "Alt+PgUp", enabled: () => bookmarks().size > 0, run: () => goRow(-1, rowMarked, "bookmark") },
+    { id: "goto-bookmark", menu: "Search", group: "bookmark", label: "Go To Bookmark…", enabled: () => bookmarks().size > 0, run: goToBookmark },
+    { id: "clear-bookmarks", menu: "Search", group: "bookmark", label: "Clear Bookmarks", keys: "Shift+Ctrl+F2", enabled: () => bookmarks().size > 0, run: () => setBookmarks(new Set<string>()) },
     { id: "next-exists", menu: "Search", group: "line", label: "Next Existing Line", keys: "Alt+Down", run: () => nextExisting(1) },
     { id: "prev-exists", menu: "Search", group: "line", label: "Previous Existing Line", keys: "Alt+Up", run: () => nextExisting(-1) },
-    { id: "go-left", menu: "Search", group: "line", label: "Go Left", keys: "Alt+Left", run: () => setSelSide(0) },
-    { id: "go-right", menu: "Search", group: "line", label: "Go Right", keys: "Alt+Right", run: () => setSelSide(1) },
+    { id: "go-left", menu: "Search", group: "line", label: "Go Left", keys: "Alt+Left", run: () => paneFocus.focus(0, paneL) },
+    { id: "go-right", menu: "Search", group: "line", label: "Go Right", keys: "Alt+Right", run: () => paneFocus.focus(1, paneR) },
     { id: "goto", menu: "Search", group: "line", label: "Go To Line…", keys: "Ctrl+G", run: goToLine },
     { id: "find", menu: "Search", group: "find", label: "Find…", keys: "Ctrl+F", inInputs: true, run: () => (setFindOpen(true), findInput?.focus(), findInput?.select()) },
     { id: "find-next", menu: "Search", group: "find", label: "Find Next", keys: "F3", run: () => find(1) },
     { id: "find-prev", menu: "Search", group: "find", label: "Find Previous", keys: "Shift+F3", run: () => find(-1) },
+    { id: "replace", menu: "Search", group: "find", label: "Replace…", keys: "Ctrl+H", inInputs: true, run: () => (setFindOpen(true), setReplaceOpen(true), findInput?.focus()) },
     filterCmd("all", "Show All"),
     filterCmd("diffs", "Show Differences"),
     filterCmd("context", "Show Context"),
     filterCmd("same", "Show Same"),
-    { id: "word-wrap", menu: "View", group: "wrap", label: "Word Wrap", keys: "Alt+Z", checked: wordWrap, run: toggleWordWrap },
+    { id: "word-wrap", menu: "View", group: "wrap", label: "Word Wrap", checked: wrap, run: toggleWrap },
+    { id: "syntax", menu: "View", group: "wrap", label: "Syntax Highlighting", checked: syntax, enabled: () => !!format()?.grammar?.length, run: () => setSyntax(!syntax()) },
+    { id: "details-text", menu: "View", group: "details", label: "Text Details", checked: () => detailsMode() === "text", run: () => setDetailsMode("text") },
+    { id: "details-hex", menu: "View", group: "details", label: "Hex Details", checked: () => detailsMode() === "hex", run: () => setDetailsMode("hex") },
+    { id: "details-align", menu: "View", group: "details", label: "Alignment Details", checked: () => detailsMode() === "align", run: () => setDetailsMode("align") },
+    { id: "visible-ws", menu: "View", group: "wrap", label: "Visible Whitespace", checked: showWs, run: () => setShowWs(!showWs()) },
     { id: "ignore-unimp", menu: "View", group: "rules", label: "Ignore Unimportant Differences", checked: ignoreUnimportant, run: () => setIgnoreUnimportant(!ignoreUnimportant()) },
   ]);
   const k = (id: string) => {
@@ -1271,7 +1815,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
 
   const status = createMemo(() => {
     const r = result();
-    if (!r) return busy() ? "Comparing…" : "";
+    if (!r) return busy() ? "Comparing…" : binaryHeld() ? "Binary files are not compared as text" : "";
     const imp = r.important;
     const unimp = r.unimportant;
     if (r.identical) return "Files are identical";
@@ -1300,7 +1844,7 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     if (!vis.length) return -1;
     const pane = paneOf(s);
     const y = Math.max(0, Math.min(pane.clientHeight - 1, clientY - pane.getBoundingClientRect().top)) + pane.scrollTop;
-    return vis[layout().at(Math.floor(y / editorRowHeight()))];
+    return vis[Math.min(vis.length - 1, rowAtScroll(y))];
   }
 
   /** Column of row `ri` in pane `s` under a viewport point: 0 before the text, the line end after it. */
@@ -1398,28 +1942,26 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     return (
       <div
         class="tpane"
-        classList={{ wrapped: wordWrap() }}
         id={`text-pane-${tab().id}-${s}`}
         ref={(el) => (s === 0 ? (paneL = el) : (paneR = el))}
+        {...paneFocus.paneProps(s)}
         onScroll={(e) => onScroll(e.currentTarget, s === 0 ? paneR : paneL)}
       >
         <div
           class="tpane-inner"
-          style={{ height: `${layout().total * editorRowHeight()}px`, width: wordWrap() ? "100%" : `calc(${(s === 0 ? maxL() : maxR()) + 2}ch + 82px)` }}
+          style={{
+            height: `${layout()?.total ?? visible().length * editorRowHeight()}px`,
+            width: wrap() ? "100%" : `calc(${(s === 0 ? maxL() : maxR()) + 2}ch + 82px)`,
+          }}
         >
-          <div class="wrap-ruler" aria-hidden="true" ref={(el) => (s === 0 ? (rulerL = el) : (rulerR = el))}>
-            <span class="gut" />
-            <span class="ln" />
-            <span class="wrap-area">
-              <span class="wrap-probe">{PROBE}</span>
-            </span>
-          </div>
           <Index each={windowRows()}>
             {(item) => {
               const row = () => result()!.rows[item().ri];
               const idx = () => row()[key];
               const k = () => kindOf(row());
               const isEditing = () => editing()?.ri === item().ri && editing()?.side === s;
+              /** Wrapped display segments of this side's line, with the diff highlights remapped. */
+              const segs = () => wrapSegments(lines(s)[idx()!] ?? "", wrapCols(), settings.tabSize || 4, k() === "same" ? undefined : row()[spansKey]);
               /**
                * Gutter copy button, as in the reference editor: on the first row of
                * each difference section, or (with a line selection) on the first
@@ -1434,6 +1976,8 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
                 const h = row().h;
                 return h !== undefined && hunkActive(h) && result()!.hunks[h].start === ri ? "sec" : null;
               };
+              /** Set on mousedown when a plain left press lands on an editable line's text: its click edits. */
+              let pressEdit = false;
               return (
                 <div
                   class="trow"
@@ -1446,18 +1990,23 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
                     rsel: hasLineSel() && s === selSide() && inSel(item().ri),
                     "align-from": alignFrom()?.side === s && alignFrom()?.line === idx(),
                     "kb-target": item().ri === selRow() && s === selSide(),
+                    bookmarked: idx() !== undefined && bookmarks().has(`${s}:${idx()}`),
+                    edited: idx() !== undefined && !!edited()[s][idx()!],
                   }}
-                  style={{
-                    top: `${rowTop(item().vi)}px`,
-                    height: wordWrap() ? `${layout().lines(item().vi) * editorRowHeight()}px` : undefined,
-                  }}
+                  style={{ top: `${rowTop(item().vi)}px`, height: wrap() ? `${rowHeight(item().vi)}px` : undefined }}
                   onMouseDown={(e) => {
                     const ri = item().ri;
+                    pendingEdit = null;
                     // Keep a line selection for its context menu.
                     if (e.button === 2 && s === selSide() && inSel(ri)) return;
                     setTextSel(null);
                     const from = alignFrom();
                     if (from && from.side !== s && idx() !== undefined) return completeAlign(from, { side: s, line: idx()! });
+                    // Presses inside the open editor move its own cursor.
+                    if ((e.target as HTMLElement).closest(".line-edit")) return void (pressEdit = false);
+                    // The gutter and line number only select, so line commands (Del, Shift+Down…) stay one click away.
+                    pressEdit = e.button === 0 && !e.shiftKey && !from && !readOnly(s) && !(e.target as HTMLElement).closest(".gut, .ln");
+                    if (e.button === 0 && !e.shiftKey) caretHint = { ri, side: s, offset: caretOffsetAt(e, e.currentTarget, s, idx()) };
                     if (e.shiftKey && selRow() >= 0 && s === selSide()) {
                       e.preventDefault();
                       if (selAnchor() < 0) setSelAnchor(selRow());
@@ -1472,7 +2021,20 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
                     });
                     if (e.button === 0 && !(e.target as HTMLElement).closest("input")) startDrag(s, e);
                   }}
-                  onDblClick={() => !readOnly(s) && setEditing({ ri: item().ri, side: s })}
+                  onDblClick={(e) => !readOnly(s) && setEditing({ ri: item().ri, side: s, caret: caretOffsetAt(e, e.currentTarget, s, idx()) })}
+                  onMouseUp={() => {
+                    // Edit on release rather than on click: keeping the previous line's edit re-renders rows
+                    // between press and release, and the browser then drops the click.
+                    if (!pressEdit) return;
+                    pressEdit = false;
+                    // A text drag (tracked by startDrag, or the browser's own selection, such as the word
+                    // selection of a double-click) is not an edit click.
+                    const sel = window.getSelection();
+                    if (textSel() || (sel && !sel.isCollapsed)) return;
+                    const ri = item().ri;
+                    const offset = caretHint?.ri === ri && caretHint.side === s ? caretHint.offset : undefined;
+                    setEditing({ ri, side: s, caret: offset });
+                  }}
                   onContextMenu={(e) => showContextMenu(e, tab().id, paneMenu(s))}
                 >
                   <span
@@ -1490,7 +2052,10 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
                           classList={{ line: b() !== "sec", left: s === 1 }}
                           tabIndex={-1}
                           title={`${b() === "sel" ? "Copy selection" : b() === "line" ? "Copy selected lines" : "Copy section"} to ${s === 0 ? "right" : "left"} (${displayKeys(b() === "line" ? (s === 0 ? "Shift+Ctrl+R" : "Shift+Ctrl+L") : s === 0 ? "Ctrl+R" : "Ctrl+L")})`}
-                          onMouseDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => {
+                            pressEdit = false;
+                            e.stopPropagation();
+                          }}
                           onDblClick={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1510,27 +2075,60 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
                     when={isEditing()}
                     fallback={
                       <span class="tx">
-                        {idx() !== undefined && (
-                          <WrappedText
-                            text={lines(s)[idx()!] ?? ""}
-                            starts={wraps[s]()(lines(s)[idx()!])}
-                            spans={k() === "same" ? undefined : row()[spansKey]}
-                            cls={row().k === "unimportant" ? "hl-u" : "hl"}
-                          />
-                        )}
+                        {idx() !== undefined &&
+                          (wrap() ? (
+                            segs().map((seg, n, all) => {
+                              // Syntax colours follow the raw line, so wrapped lines with tabs (expanded to spaces) go without.
+                              const raw = lines(s)[idx()!] ?? "";
+                              const at = all.slice(0, n).reduce((acc, x) => acc + x.text.length, 0);
+                              const toks = raw.includes("\t") ? undefined : clipTokens(tokensOf(s, idx()), at, at + seg.text.length);
+                              return (
+                                <div class="txseg">
+                                  <RichText text={seg.text} spans={seg.spans} cls={row().k === "unimportant" ? "hl-u" : "hl"} tokens={toks} ws={showWs()} />
+                                  <Show when={showWs() && n === all.length - 1 && eolMark(s, idx()!)}>{(eol) => <EolMark eol={eol()} />}</Show>
+                                </div>
+                              );
+                            })
+                          ) : (
+                            <>
+                              <RichText
+                                text={lines(s)[idx()!] ?? ""}
+                                spans={k() === "same" ? undefined : row()[spansKey]}
+                                cls={row().k === "unimportant" ? "hl-u" : "hl"}
+                                tokens={tokensOf(s, idx())}
+                                ws={showWs()}
+                              />
+                              <Show when={showWs() && eolMark(s, idx()!)}>{(eol) => <EolMark eol={eol()} />}</Show>
+                            </>
+                          ))}
                       </span>
                     }
                   >
                     <input
                       class="line-edit"
-                      value={idx() !== undefined ? lines(s)[idx()!] : ""}
-                      ref={(el) => setTimeout(() => el.focus())}
+                      // Read once: live preview rewrites the line while it is typed, which must not reset the input.
+                      value={untrack(() => editing()?.initial ?? (idx() !== undefined ? lines(s)[idx()!] : ""))}
+                      ref={(el) =>
+                        (editInput = el, queueMicrotask(() => {
+                          el.focus();
+                          const c = editing()?.caret ?? el.value.length;
+                          el.setSelectionRange(c, c);
+                        }))
+                      }
+                      onInput={(e) => scheduleLive(e.currentTarget.value)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") commitEdit(e.currentTarget.value);
-                        if (e.key === "Escape") setEditing(null);
+                        if (e.key === "Escape") cancelEdit();
+                        if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                          e.preventDefault();
+                          editNeighbour(e.key === "ArrowUp" ? -1 : 1, e.currentTarget);
+                        }
+                        // A shortcut (Ctrl+R, Ctrl+S, F5…) keeps the edit and then runs as usual, since a single
+                        // click opens the editor; text-editing keys stay in the editor.
+                        if (isShortcut(e)) return void commitEdit(e.currentTarget.value);
                         e.stopPropagation();
                       }}
-                      onBlur={(e) => editing() && commitEdit(e.currentTarget.value)}
+                      onBlur={(e) => !movingEditor && e.currentTarget === editInput && editing() && commitEdit(e.currentTarget.value)}
                     />
                   </Show>
                 </div>
@@ -1542,8 +2140,6 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     );
   };
 
-  const isBinary = () => meta()[0]?.binary || meta()[1]?.binary;
-
   return (
     <div
       class="view"
@@ -1553,36 +2149,50 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
     >
       <div class="toolbar">
         <SessionButtons tab={tab()} />
-        <Btn title="Previous difference" kbd={k("prev")} onClick={() => nextHunk(-1)}>▲ Prev</Btn>
-        <Btn title="Next difference" kbd={k("next")} onClick={() => nextHunk(1)}>▼ Next</Btn>
+        <Btn icon="prev" title="Previous difference" kbd={k("prev")} onClick={() => nextHunk(-1)}>Prev</Btn>
+        <Btn icon="next" title="Next difference" kbd={k("next")} onClick={() => nextHunk(1)}>Next</Btn>
         <span class="sep" />
-        <Btn title="Copy current section to left" kbd={k("cl")} onClick={() => copyHunk(0)} disabled={readOnly(0)}>⇐ Copy to Left</Btn>
-        <Btn title="Copy current section to right" kbd={k("cr")} onClick={() => copyHunk(1)} disabled={readOnly(1)}>Copy to Right ⇒</Btn>
+        <Btn icon="copyLeft" title="Copy current section to left" kbd={k("cl")} onClick={() => copyHunk(0)} disabled={readOnly(0)}>Copy to Left</Btn>
+        <Btn icon="copyRight" title="Copy current section to right" kbd={k("cr")} onClick={() => copyHunk(1)} disabled={readOnly(1)}>Copy to Right</Btn>
         <span class="sep" />
-        <Btn title="Insert empty line after selection" kbd="Ctrl+Enter" onClick={() => insertLine()}>+ Line</Btn>
-        <Btn title="Delete selected line" kbd="Del" onClick={deleteLine}>− Line</Btn>
-        <Btn title="Undo" kbd={k("undo")} onClick={undo}>↶ Undo</Btn>
-        <Btn title="Save changed sides" kbd={k("save")} onClick={saveAll} disabled={!dirty()[0] && !dirty()[1]}>💾 Save</Btn>
+        <Btn icon="lineAdd" title="Insert empty line after selection" kbd="Ctrl+Enter" onClick={() => insertLine()}>Insert Line</Btn>
+        <Btn icon="lineDelete" title="Delete selected line" kbd="Del" onClick={deleteLine}>Delete Line</Btn>
+        <Btn icon="undo" title="Undo" kbd={k("undo")} onClick={undo}>Undo</Btn>
+        <Btn icon="save" title="Save changed sides" kbd={k("save")} onClick={saveAll} disabled={!dirty()[0] && !dirty()[1]}>Save</Btn>
         <span class="sep" />
         <div class="seg">
           {(["all", "diffs", "context", "same"] as Filter[]).map((f) => (
-            <Btn title={`Show ${f}`} active={filter() === f} onClick={() => setFilter(f)}>
+            <Btn icon={({ all: "all", diffs: "diffs", context: "structure", same: "same" } as const)[f]} title={`Show ${f}`} active={filter() === f} onClick={() => setFilter(f)}>
               {{ all: "All", diffs: "Diffs", context: "Context", same: "Same" }[f]}
             </Btn>
           ))}
         </div>
         <Btn
+          icon="minor"
           title="Treat unimportant differences (whitespace, blank lines…) as equal"
           active={ignoreUnimportant()}
           onClick={() => setIgnoreUnimportant(!ignoreUnimportant())}
         >
-          ≈ Ignore unimportant
+          Ignore unimportant
         </Btn>
-        <Btn title="Wrap long lines" kbd={displayKeys("Alt+Z")} active={wordWrap()} onClick={toggleWordWrap}>↵ Wrap</Btn>
-        <Btn title="Comparison rules" onClick={() => setShowRules(!showRules())} active={showRules()}>⚙ Rules</Btn>
+        <Btn
+          icon="filters"
+          title="Ignore differences that are only whitespace: turns on the three whitespace rules and Ignore unimportant (CRLF and LF always match)"
+          active={ignoreUnimportant() && wsIgnored()}
+          onClick={() => {
+            const on = !(ignoreUnimportant() && wsIgnored());
+            setRules({ ...rules(), ignoreLeadingWs: on, ignoreTrailingWs: on, ignoreEmbeddedWs: on });
+            if (on) setIgnoreUnimportant(true);
+          }}
+        >
+          Ignore whitespace
+        </Btn>
+        <Btn icon="rules" title="Comparison rules" onClick={() => setShowRules(!showRules())} active={showRules()}>Rules</Btn>
+        <Btn icon="wrap" title="Wrap lines to fit the display" active={wrap()} onClick={toggleWrap}>Wrap</Btn>
+        <Btn icon="whitespace" title="Show spaces, tabs and line endings" active={showWs()} onClick={() => setShowWs(!showWs())}>Show Whitespace</Btn>
         <span class="sep" />
-        <Btn title="Swap sides" onClick={swap}>⇄ Swap</Btn>
-        <Btn title="Reload files" kbd={k("f5")} onClick={reload}>⟳ Refresh</Btn>
+        <Btn icon="swap" title="Swap sides" onClick={swap}>Swap</Btn>
+        <Btn icon="refresh" title="Reload files" kbd={k("f5")} onClick={reload}>Refresh</Btn>
         <SessionSaveButton tab={tab()} onSave={saveSession} />
       </div>
       <Show when={findOpen()}>
@@ -1591,9 +2201,26 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
           onQuery={setFindQuery}
           matchCase={findCase()}
           onMatchCase={setFindCase}
+          regex={findRegex()}
+          onRegex={setFindRegex}
           onFind={find}
-          onClose={() => setFindOpen(false)}
+          onClose={() => (setFindOpen(false), setReplaceOpen(false))}
           inputRef={(el) => (findInput = el)}
+          replace={replaceOpen() ? { value: replaceText(), onValue: setReplaceText, onReplace: replaceCurrent, onReplaceAll: replaceAll } : undefined}
+        />
+      </Show>
+      <Show when={showFormat()}>
+        <FormatPanel
+          formatName={formatName()}
+          format={format()}
+          onFormat={(name) => updateTab(tab().id, { options: { ...tab().options, format: name } })}
+          encodings={encodings()}
+          onEncodings={(enc) => {
+            updateTab(tab().id, { options: { ...tab().options, encodings: enc } });
+            void reloadEncodings();
+          }}
+          unimportant={rules().unimportantItems ?? format()?.unimportant ?? []}
+          onUnimportant={(items) => setRules({ ...rules(), unimportantItems: items })}
         />
       </Show>
       <Show when={showRules()}>
@@ -1606,14 +2233,21 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
       <Show when={isBinary()}>
         <div class="banner">
           One of the files looks binary.{" "}
+          <Show when={bothArchives()}>
+            <button class="link" onClick={() => openTab({ kind: "folder", paths: [...tab().paths] })}>Compare as Folders</button>{" · "}
+          </Show>
           <button class="link" onClick={() => openTab({ kind: "hex", paths: [...tab().paths] })}>Open in Hex Compare</button>
+          <Show when={binaryHeld()}>
+            {" · "}
+            <button class="link" onClick={() => { setTextAnyway(true); recompute(true); }}>Compare as text anyway</button>
+          </Show>
         </div>
       </Show>
       <div class="paths two">
         <PathBar side={0} value={tab().paths[0] ?? ""} title={tab().titles?.[0]} onCommit={(p) => changePath(0, p)} readOnly={readOnly(0)} dirty={dirty()[0]} info={sideInfo(0)} onSave={() => saveSide(0)} saveTitle="Save left file" />
         <PathBar side={1} value={tab().paths[1] ?? ""} title={tab().titles?.[1]} onCommit={(p) => changePath(1, p)} readOnly={readOnly(1)} dirty={dirty()[1]} info={sideInfo(1)} onSave={() => saveSide(1)} saveTitle="Save right file" />
       </div>
-      <div class="tcompare">
+      <div class="tcompare" classList={{ wrapped: wrap() }}>
         <div
           class="overview"
           ref={overview}
@@ -1635,7 +2269,10 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
               <div
                 class="ov-mark"
                 classList={{ imp: mark.important, cur: cur() === mark.index }}
-                style={{ top: `${layout().top(mark.start) / Math.max(1, layout().total) * 100}%`, height: `max(2px, ${(layout().top(mark.end) - layout().top(mark.start)) / Math.max(1, layout().total) * 100}%)` }}
+                style={{
+                  top: `${rowTop(mark.start) / Math.max(1, layout()?.total ?? visible().length * editorRowHeight()) * 100}%`,
+                  height: `max(2px, ${(rowTop(mark.end) - rowTop(mark.start)) / Math.max(1, layout()?.total ?? visible().length * editorRowHeight()) * 100}%)`,
+                }}
                 onClick={(event) => { event.stopPropagation(); if (event.button === 0) goHunk(mark.index); }}
               />
             )}
@@ -1648,24 +2285,29 @@ export default function TextCompare(props: { tab: Tab; active: boolean }) {
         <div class="divider" />
         <Pane side={1} />
       </div>
-      <div class="details" classList={{ wrapped: wordWrap() }}>
-        <Show when={selRowData()} fallback={<div class="muted">Select a line to see details. Double-click a line to edit it.</div>}>
-          {(row) => (
-            <>
-              <div class="dline">
-                <span class="dl-tag">L</span>
-                <span class="tx">
-                  {row().l !== undefined && <Highlighted text={L()[row().l!] ?? ""} spans={row().ls} cls="hl" />}
-                </span>
-              </div>
-              <div class="dline">
-                <span class="dl-tag">R</span>
-                <span class="tx">
-                  {row().r !== undefined && <Highlighted text={R()[row().r!] ?? ""} spans={row().rs} cls="hl" />}
-                </span>
-              </div>
-            </>
-          )}
+      <div class="details" classList={{ [`details-${detailsMode()}`]: true }}>
+        <Show when={selRowData()} fallback={<div class="muted">Select a line to see details. Click a line's text to edit it, or its line number to select it.</div>}>
+          {(row) => {
+            const left = () => (row().l !== undefined ? L()[row().l!] ?? "" : null);
+            const right = () => (row().r !== undefined ? R()[row().r!] ?? "" : null);
+            const views: Record<DetailsMode, () => JSX.Element> = {
+              hex: () => <HexDetails left={left()} right={right()} />,
+              align: () => <AlignDetails left={left() ?? ""} right={right() ?? ""} />,
+              text: () => (
+                <>
+                  <div class="dline">
+                    <span class="dl-tag">L</span>
+                    <span class="tx">{left() !== null && <RichText text={left()!} spans={row().ls} cls="hl" ws={showWs()} />}</span>
+                  </div>
+                  <div class="dline">
+                    <span class="dl-tag">R</span>
+                    <span class="tx">{right() !== null && <RichText text={right()!} spans={row().rs} cls="hl" ws={showWs()} />}</span>
+                  </div>
+                </>
+              ),
+            };
+            return <>{views[detailsMode()]()}</>;
+          }}
         </Show>
       </div>
       <div class="statusbar">

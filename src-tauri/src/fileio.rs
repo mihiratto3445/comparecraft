@@ -70,6 +70,29 @@ pub fn decode(bytes: &[u8]) -> (String, String, bool) {
     }
 }
 
+/// Decodes with an explicit encoding (Session Settings › Format), skipping a matching BOM.
+/// Returns (text, canonical encoding name, BOM present).
+pub fn decode_as(bytes: &[u8], label: &str) -> io::Result<(String, String, bool)> {
+    match label {
+        "" | "auto" => Ok(decode(bytes)),
+        "UTF-8" => match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            Some(rest) => Ok((String::from_utf8_lossy(rest).into_owned(), "UTF-8".into(), true)),
+            None => Ok((String::from_utf8_lossy(bytes).into_owned(), "UTF-8".into(), false)),
+        },
+        _ => {
+            let enc = encoding_rs::Encoding::for_label(label.as_bytes()).ok_or_else(|| io::Error::other(format!("unknown encoding: {label}")))?;
+            let (text, bom) = match enc.decode_with_bom_removal(bytes) {
+                (t, _) => (t, bytes.len() >= 2 && encoding_rs::Encoding::for_bom(bytes).is_some_and(|(e, _)| e == enc)),
+            };
+            let name = match enc.name() {
+                "windows-1252" => "Windows-1252".to_string(),
+                n => n.to_string(),
+            };
+            Ok((text.into_owned(), name, bom))
+        }
+    }
+}
+
 pub fn encode(text: &str, encoding: &str, bom: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() + 3);
     match encoding {
@@ -91,6 +114,11 @@ pub fn encode(text: &str, encoding: &str, bom: bool) -> Vec<u8> {
         }
         "Windows-1252" => {
             let (b, _, _) = encoding_rs::WINDOWS_1252.encode(text);
+            out.extend_from_slice(&b);
+        }
+        other if other != "UTF-8" && encoding_rs::Encoding::for_label(other.as_bytes()).is_some_and(|e| e != encoding_rs::UTF_8) => {
+            let enc = encoding_rs::Encoding::for_label(other.as_bytes()).unwrap();
+            let (b, _, _) = enc.encode(text);
             out.extend_from_slice(&b);
         }
         _ => {
@@ -162,14 +190,23 @@ pub fn read_all(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 pub fn load_text(path: &str) -> io::Result<TextFile> {
-    let p = Path::new(path);
+    load_text_as(path, "")
+}
+
+/// Loads a text file with an explicit encoding ("" or "auto" detects it).
+pub fn load_text_as(path: &str, encoding: &str) -> io::Result<TextFile> {
+    // A file inside an archive is read from its unpacked copy, and can't be saved.
+    // A remote file is read from its downloaded copy, and saved back to the server.
+    let real = crate::archive::resolve(path)?;
+    let member = real != Path::new(path) && !crate::remote::is_remote(path);
+    let p = real.as_path();
     let meta = fs::metadata(p)?;
     if meta.is_dir() {
         return Err(io::Error::other(format!("{path} is a folder")));
     }
     let bytes = read_all(p)?;
     let binary = looks_binary(&bytes);
-    let (text, encoding, bom) = decode(&bytes);
+    let (text, encoding, bom) = decode_as(&bytes, encoding)?;
     let (lines, eol, final_newline) = split_lines(&text);
     Ok(TextFile {
         path: path.to_string(),
@@ -181,7 +218,7 @@ pub fn load_text(path: &str) -> io::Result<TextFile> {
         size: meta.len(),
         modified: modified_ms(&meta),
         binary,
-        read_only: meta.permissions().readonly(),
+        read_only: member || meta.permissions().readonly(),
     })
 }
 
@@ -258,6 +295,22 @@ pub fn save_text(
     final_newline: bool,
     backup: Option<&BackupSpec>,
 ) -> io::Result<()> {
+    let text = join_lines(lines, eol, final_newline);
+    save_bytes(path, &encode(&text, encoding, bom), backup)
+}
+
+/// Writes `data` to `path` as is, first backing up an existing file when `backup` is given.
+/// Items inside archives can't be written.
+pub fn save_bytes(path: &str, data: &[u8], backup: Option<&BackupSpec>) -> io::Result<()> {
+    if crate::archive::is_member(path) {
+        return Err(crate::archive::read_only_error(path));
+    }
+    if crate::remote::is_remote(path) {
+        if let Some(spec) = backup {
+            crate::remote::backup(path, spec)?;
+        }
+        return crate::remote::write(path, data);
+    }
     let p = Path::new(path);
     if let Some(spec) = backup {
         if p.is_file() {
@@ -269,11 +322,13 @@ pub fn save_text(
             fs::create_dir_all(parent)?;
         }
     }
-    let text = join_lines(lines, eol, final_newline);
-    fs::write(p, encode(&text, encoding, bom))
+    fs::write(p, data)
 }
 
 pub fn path_info(path: &str) -> PathInfo {
+    if crate::remote::is_remote(path) {
+        return remote_info(path);
+    }
     match fs::metadata(path) {
         Ok(m) => {
             let kind = if m.is_dir() { "folder".to_string() } else { detect_kind(path) };
@@ -286,6 +341,7 @@ pub fn path_info(path: &str) -> PathInfo {
                 kind,
             }
         }
+        Err(_) if crate::archive::is_member(path) => member_info(path),
         Err(_) => PathInfo {
             path: path.into(),
             exists: false,
@@ -295,6 +351,50 @@ pub fn path_info(path: &str) -> PathInfo {
             kind: "missing".into(),
         },
     }
+}
+
+/// Path info of an `sftp://` item, with the password left out of its path; "missing" when it
+/// can't be reached.
+fn remote_info(path: &str) -> PathInfo {
+    let shown = crate::remote::sanitize(path);
+    match crate::remote::stat(&shown) {
+        Ok(st) => {
+            let kind = if st.is_dir { "folder".into() } else { detect_kind(&shown) };
+            PathInfo { path: shown, exists: true, is_dir: st.is_dir, size: st.len, modified: st.modified, kind }
+        }
+        Err(_) => PathInfo { path: shown, exists: false, is_dir: false, size: 0, modified: None, kind: "missing".into() },
+    }
+}
+
+/// Whether `path` exists: on disk, inside an archive or on an SFTP server.
+pub fn exists(path: &str) -> bool {
+    if crate::remote::is_remote(path) {
+        return crate::remote::stat(path).is_ok();
+    }
+    Path::new(path).exists()
+}
+
+/// Whether `path` is a folder on disk or on an SFTP server.
+pub fn is_dir(path: &str) -> bool {
+    if crate::remote::is_remote(path) {
+        return crate::remote::is_dir(path);
+    }
+    Path::new(path).is_dir()
+}
+
+/// Path info of an item inside an archive; "missing" when the archive has no such item.
+fn member_info(path: &str) -> PathInfo {
+    let found = crate::archive::split(path).and_then(|(file, rel)| Some((crate::archive::cached(&file).ok()?, rel)));
+    let meta = found.as_ref().and_then(|(a, rel)| a.meta(rel));
+    let Some(m) = meta else {
+        return PathInfo { path: path.into(), exists: false, is_dir: false, size: 0, modified: None, kind: "missing".into() };
+    };
+    let kind = if m.is_dir {
+        "folder".into()
+    } else {
+        crate::archive::resolve(path).map_or_else(|_| "text".into(), |p| detect_kind(&p.to_string_lossy()))
+    };
+    PathInfo { path: path.into(), exists: true, is_dir: m.is_dir, size: m.len, modified: m.modified, kind }
 }
 
 const IMAGE_EXTS: &[&str] = &[
@@ -316,7 +416,9 @@ pub fn detect_kind(path: &str) -> String {
         return "table".into();
     }
     let mut buf = vec![0u8; 8192];
-    if let Ok(mut f) = fs::File::open(path) {
+    // A remote file is looked at in its downloaded copy.
+    let local = if crate::remote::is_remote(path) { crate::remote::fetch(path).ok() } else { Some(PathBuf::from(path)) };
+    if let Some(mut f) = local.and_then(|p| fs::File::open(p).ok()) {
         if let Ok(n) = f.read(&mut buf) {
             if looks_binary(&buf[..n]) {
                 return "hex".into();
@@ -383,6 +485,20 @@ mod tests {
         let ps = p.to_string_lossy().into_owned();
         save_text(&ps, &["two".into()], "UTF-8", false, "LF", true, Some(&BackupSpec::default())).unwrap();
         assert_eq!(fs::read_to_string(d.path().join("f.txt.bak")).unwrap(), "one");
+    }
+
+    #[test]
+    fn save_bytes_writes_raw_data_with_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub").join("f.bin");
+        let ps = p.to_string_lossy().into_owned();
+        save_bytes(&ps, &[0, 0xFF, b'\r', b'\n'], Some(&BackupSpec::default())).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), vec![0, 0xFF, b'\r', b'\n']);
+        assert!(!d.path().join("sub").join("f.bin.bak").exists());
+        save_bytes(&ps, &[1], Some(&BackupSpec::default())).unwrap();
+        assert_eq!(fs::read(d.path().join("sub").join("f.bin.bak")).unwrap(), vec![0, 0xFF, b'\r', b'\n']);
+        save_bytes(&ps, &[], None).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), Vec::<u8>::new());
     }
 
     #[test]

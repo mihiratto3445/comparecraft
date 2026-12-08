@@ -387,6 +387,11 @@ mod imp {
             std::env::set_var("COMPARECRAFT_DATA_DIR", d.path());
             std::env::set_var("COMPARECRAFT_CONFIG_DIR", d.path());
             std::env::remove_var("COMPARECRAFT_CONTEXT_LEFT_FILE");
+            // The cdylib is built by the shell-extension script, not by `cargo test`, so
+            // point the lookup at a stub; the provider only needs the path substituted.
+            let stub_library = d.path().join("libcomparecraft_menu.so");
+            fs::write(&stub_library, b"stub").unwrap();
+            std::env::set_var("COMPARECRAFT_MENU_LIBRARY", &stub_library);
             let item = |id: &str, enabled: bool| ShellItem {
                 id: id.into(),
                 enabled,
@@ -400,10 +405,10 @@ mod imp {
             .unwrap();
             let st = status();
             assert!(st.supported);
-            assert!(st.supported);
             let provider = fs::read_to_string(d.path().join("nautilus-python/extensions/comparecraft.py")).unwrap();
             assert_eq!(fs::read(d.path().join("comparecraft/native/libcomparecraft_menu.so")).unwrap(), b"stub");
             assert!(!provider.contains("@COMPARECRAFT_MENU_LIBRARY@"));
+            assert!(d.path().join("comparecraft/native/libcomparecraft_menu.so").is_file());
             assert!(!d.path().join("kio/servicemenus/comparecraft-compare.desktop").exists());
             assert!(!d.path().join("Thunar/uca.xml").exists());
             set(&[]).unwrap();

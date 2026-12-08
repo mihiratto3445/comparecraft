@@ -175,9 +175,11 @@ release verification.
 
 The [vscode-extension workflow](../../.github/workflows/vscode-extension.yml)
 runs unit tests, packaging, and `test:vsix` on Windows, macOS, and Linux against a
-helper built from source, then uploads the VSIX as a workflow artifact. Relevant
-pushes to `main`, pull requests, and manual dispatch run all these checks without
-publishing, using the checked-in extension version. When a GitHub release is
+helper built from source, then uploads the VSIX as a workflow artifact. It runs
+only for releases and manual dispatch (Actions › vscode-extension › Run workflow),
+not for pull requests or pushes to `main`. A manual run tests and packages without
+publishing, using the checked-in extension version; run it before merging a change
+that needs the extension checks. When a GitHub release is
 created, the workflow uses the release's tagged source. The tag must use `vN.N.N`
 or `vN.N.N-pre` (for example, `v1.2.3` or `v1.2.3-beta.1`, checked by
 `scripts/version.mjs`); CI sets the extension manifest and lockfile version to

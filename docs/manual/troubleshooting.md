@@ -16,7 +16,7 @@ Folder Compare does not open files unless you ask it to compare contents. Two fi
 
 ## Text Compare shows differences in blue
 
-Blue differences are unimportant: by default, differences in whitespace and character case are unimportant. They are still differences, so the files are not identical. To make them count as important, click **⚙ Rules** and clear the corresponding boxes. See [Comparison rules](text-compare.md#comparison-rules).
+Blue differences are unimportant: by default, differences in whitespace and character case are unimportant. They are still differences, so the files are not identical. To make them count as important, click **Rules** and clear the corresponding boxes. See [Comparison rules](text-compare.md#comparison-rules).
 
 ## Line endings and encodings
 
@@ -28,7 +28,7 @@ Because the files differ byte by byte, a binary comparison still reports them as
 
 CompareCraft treats a file as binary when it contains a zero byte in its first 8 KB, unless the file starts with a UTF-16 byte order mark. Such files open in Hex Compare when CompareCraft chooses the viewer automatically. If one of the files in a Text Compare looks binary, a banner offers **Open in Hex Compare**.
 
-To force a viewer, start the comparison from the matching card on the Home view, or, in Folder Compare, right-click the file and choose the viewer from the **Open With** submenu.
+To force a viewer, start the comparison from the matching icon on the Home view, or, in Folder Compare, right-click the file and choose the viewer from the **Open With** submenu.
 
 ## Large files
 
@@ -111,10 +111,20 @@ Shortcuts belong to a view, and many commands are only available when something 
 
 The following are not implemented yet:
 
-- folder merge and three-way folder compare
+- three-way folder compare
 - source-control integration
 - media, registry and version-information compare; picture metadata compare
 - archives as folders; FTP/SFTP and cloud locations
+
+## Building from source cannot find glib-2.0
+
+The shell menu library links GLib directly, so a Linux build needs the GLib development files as well as the WebKitGTK ones. Without them the Rust link step stops with:
+
+```
+rust-lld: error: unable to find library -lglib-2.0
+```
+
+Install the development package: `libglib2.0-dev` on Debian, Ubuntu and Mint, `glib2-devel` on Fedora, or `glib2` on Arch. [Getting Started](getting-started.md#build-from-source) lists the full set of prerequisites.
 
 ## Report a problem
 

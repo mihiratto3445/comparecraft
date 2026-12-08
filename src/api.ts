@@ -12,8 +12,28 @@ export interface LaunchSpec {
   output: string | null;
   saveTarget: string | null;
   noBackups: boolean;
+  /** Conflicts start resolved in favour of this side (-favorleft / -favorright). */
+  favor?: "left" | "right" | null;
   session: string | null;
   message: string | null;
+}
+
+/** A tab's state as it moves to a new window (dragged off the tab bar). */
+export interface MovedTab {
+  kind: ViewKind;
+  paths: string[];
+  titles: (string | null)[];
+  readOnly: boolean[];
+  options: Record<string, unknown>;
+  sessionId: string;
+  sessionName?: string;
+  locked?: boolean;
+  output?: string | null;
+  saveTarget?: string | null;
+  noBackups?: boolean;
+  favor?: "left" | "right" | null;
+  expandAll?: boolean;
+  filters?: string | null;
 }
 
 export interface PathInfo {
@@ -43,8 +63,15 @@ export interface Rules {
   ignoreLeadingWs: boolean;
   ignoreTrailingWs: boolean;
   ignoreEmbeddedWs: boolean;
-  /** Orphan (one-sided) lines are unimportant when their content is unimportant. */
+  /** Blank lines are unimportant differences. */
   ignoreBlankLines: boolean;
+  /** Lines present on one side only are always important, whatever their text. */
+  orphansImportant?: boolean;
+  /** CRLF vs LF vs CR line endings are important differences. */
+  compareLineEndings?: boolean;
+  /** Each file's line ending ("CRLF", "LF", "CR" or "Mixed"), filled in when comparing. */
+  leftEol?: string;
+  rightEol?: string;
   /** Line alignment: standard, unaligned, Myers O(ND) or Patience Diff. */
   algorithm: "standard" | "none" | "myers" | "patience";
   /** Lines the standard alignment searches ahead for matching runs (default 2000). */
@@ -55,6 +82,31 @@ export interface Rules {
   neverAlignDiffs?: boolean;
   /** Text treated as equivalent when aligning ("Replacement…"); such differences are unimportant. */
   replacements?: Replacement[];
+  /** File format grammar; filled in from the file format when comparing. */
+  grammar?: GrammarRule[];
+  /** Grammar items treated as unimportant (Session Settings › Importance); undefined = the format's defaults. */
+  unimportantItems?: string[];
+  /** Multi-line grammar items never continue onto the next line. */
+  linesIndependent?: boolean;
+  /** In-line differences are compared character by character (fixed-width columns). */
+  columnBased?: boolean;
+}
+
+/** One rule of a file format grammar (see `src-tauri/src/grammar.rs`). */
+export interface GrammarRule {
+  /** Grammar item ("Comments", "Strings", …). */
+  name: string;
+  kind: "line" | "block" | "list" | "regex";
+  start?: string;
+  end?: string;
+  escape?: string;
+  words?: string[];
+  pattern?: string;
+  caseInsensitive?: boolean;
+  singleLine?: boolean;
+  /** Alignment weight of lines made only of this item. */
+  weight?: "low" | "normal" | "high";
+  style?: "comment" | "string" | "keyword" | "number" | "tag" | "other";
 }
 
 export interface Replacement {
@@ -92,6 +144,8 @@ export interface Row {
   h?: number;
   ls?: [number, number][];
   rs?: [number, number][];
+  /** Unimportant only because of a replacement rule. */
+  p?: boolean;
 }
 export interface Hunk {
   start: number;
@@ -146,10 +200,12 @@ export interface FolderOptions {
   ignoreDst?: boolean;
   /** Timestamps a whole number of hours apart are equal. */
   ignoreTz?: boolean;
-  /** Exclude items ignored by either side's .gitignore files (and `.git` folders). */
-  respectGitignore?: boolean;
-  /** Pair left-only and right-only files with identical contents as moved/renamed. */
+  /** Mark one-sided files whose identical content sits at another path as moved/renamed. */
   detectMoves?: boolean;
+  /** Skip items excluded by .gitignore files (and the .git folder). */
+  useGitignore?: boolean;
+  /** Show archive files (zip, jar, war, ear) as folders of their contents. Desktop only. */
+  expandArchives?: boolean;
 }
 export interface FolderComparisonProgress {
   requestId: string;
@@ -190,6 +246,13 @@ export interface Side {
   size: number;
   modified: number | null;
 }
+/** Whether one side of a folder comparison can be changed (status under each pane). */
+export interface SideAccess {
+  editable: boolean;
+  /** Short explanation; empty for a writable folder. */
+  reason: string;
+}
+
 export interface FNode {
   name: string;
   rel: string;
@@ -199,10 +262,10 @@ export interface FNode {
   status: Status;
   newer?: "left" | "right";
   error?: string;
+  /** Orphan whose identical content exists on the other side: that item's relative path. */
+  moved?: string;
   /** Set when the criteria compared the files' contents. */
   content?: ContentVerdict;
-  /** Orphan file with an identical orphan copy on the other side: that node's `rel`. */
-  moved?: string;
   children?: FNode[];
   /** Ignore folder structure: each side's relative path. */
   leftPath?: string;
@@ -215,8 +278,8 @@ export interface Summary {
   diff: number;
   leftOnly: number;
   rightOnly: number;
-  /** Moved/renamed pairs; their files are not counted in `leftOnly`/`rightOnly`. */
-  moved?: number;
+  /** Moved/renamed pairs (counted once per pair). */
+  moved: number;
   errors: number;
 }
 export interface FolderResult {
@@ -254,6 +317,8 @@ export interface Action {
   mask?: number;
   /** touch: include folder contents. */
   recursive?: boolean;
+  /** The user confirmed a copy or delete inside a zip, which rewrites the archive. */
+  archiveWrite?: boolean;
 }
 export interface ItemInfo {
   exists: boolean;
@@ -334,6 +399,29 @@ export interface TableOptions {
   numTolerance: number;
   /** `numTolerance` is a percentage of the larger value. */
   numRelative: boolean;
+  /** Format › Type: column widths of fixed-width data (non-empty replaces the delimiter). */
+  fixedWidths?: number[];
+  /** Text qualifier (quote character); "" = none. */
+  quote?: string;
+  mergeDelimiters?: boolean;
+  /** Whitespace around each field is removed when reading. */
+  trimFields?: boolean;
+  /** Format › Regional. */
+  decimalSep?: string;
+  thousandsSep?: string;
+  /** "" (no date comparison), "ymd", "mdy" or "dmy". */
+  dateOrder?: string;
+  /** Session › Sheets: compared sheet pair, alignment ("name" / "order") and custom pairs. */
+  sheet?: number;
+  sheetAlign?: string;
+  sheetPairs?: { left: string | null; right: string | null }[];
+  /** Session › Columns: "position" / "name", custom pairs [left, right] and per-column handling. */
+  columnAlign?: string;
+  columnPairs?: [number | null, number | null][];
+  columnKinds?: string[];
+  /** Session › Rows: alignment without keys ("patience", "standard", "myers", "none") and sorting. */
+  rowAlign?: string;
+  sortRows?: boolean;
 }
 export interface TableRow {
   l?: number;
@@ -351,6 +439,15 @@ export interface TableResult {
   rows: TableRow[];
   delimiter: string;
   columns: number;
+  leftCols: (number | null)[];
+  rightCols: (number | null)[];
+  leftHeader: string[];
+  rightHeader: string[];
+  sheets: { left?: string; right?: string; status: string }[];
+  sheet: number;
+  leftRaw: string[][];
+  rightRaw: string[][];
+  editable: [boolean, boolean];
 }
 
 export interface Session {
@@ -365,10 +462,28 @@ export interface Session {
   locked?: boolean;
 }
 
+/** Bytes per `String.fromCharCode` call, small enough for the engine's argument limit. */
+const BASE64_CHUNK = 32768;
+
+/** Base64 of bytes, built in chunks so large buffers don't overflow the argument list. */
+export function toBase64(bytes: Uint8Array): string {
+  const starts = Array.from({ length: Math.ceil(bytes.length / BASE64_CHUNK) }, (_, i) => i * BASE64_CHUNK);
+  return btoa(starts.map((o) => String.fromCharCode(...bytes.subarray(o, o + BASE64_CHUNK))).join(""));
+}
+
 export const api = {
   takeLaunchSpec: () => invoke<LaunchSpec | null>("take_launch_spec"),
   pathInfo: (path: string) => invoke<PathInfo>("path_info", { path }),
   loadText: (path: string) => invoke<TextFile>("load_text", { path }),
+  /** Loads with an explicit encoding ("" detects it). */
+  loadTextAs: (path: string, encoding: string) => (encoding ? invoke<TextFile>("load_text_as", { path, encoding }) : invoke<TextFile>("load_text", { path })),
+  /** Loads through a file format's load conversion command. */
+  loadTextConverted: (path: string, command: string) => invoke<TextFile>("load_text_converted", { path, command }),
+  saveTextConverted: (f: { path: string; lines: string[]; encoding: string; bom: boolean; eol: string; finalNewline: boolean; command: string }) =>
+    invoke<PathInfo>("save_text_converted", f),
+  builtinFileFormats: () => invoke<unknown[]>("builtin_file_formats"),
+  /** Runs an external format command (`%1`…`%4`); resolves to its exit code. */
+  runExternal: (command: string, files: string[]) => invoke<number>("run_external", { command, files }),
   saveText: (f: { path: string; lines: string[]; encoding: string; bom: boolean; eol: string; finalNewline: boolean; backup: boolean; backupKind?: string; backupDir?: string | null }) =>
     invoke<PathInfo>("save_text", f),
   diffTexts: (left: string[], right: string[], rules: Rules) => invoke<DiffResult>("diff_texts", { left, right, rules }),
@@ -376,6 +491,10 @@ export const api = {
     invoke<MergeResult>("merge_texts", { base, left, right, rules }),
   compareFolders: (left: string, right: string, options: FolderOptions, requestId?: string) =>
     invoke<FolderResult>("compare_folders", { left, right, options, requestId }),
+  /** Stops the folder comparison started with `requestId`; resolves to whether it was running. */
+  cancelFolderComparison: (requestId: string) => invoke<boolean>("cancel_folder_comparison", { requestId }),
+  /** Whether a base folder can be changed, and why not. */
+  folderSideAccess: (path: string) => invoke<SideAccess>("folder_side_access", { path }),
   planSync: (left: string, right: string, options: FolderOptions, mode: string) =>
     invoke<Action[]>("plan_sync", { left, right, options, mode }),
   compareFolderMerge: (left: string, right: string, base: string | null, output: string | null, options: FolderOptions) =>
@@ -388,6 +507,11 @@ export const api = {
   makeReport: (request: ReportRequest, spec: ReportSpec, target: "content" | "browser" | `file:${string}`) =>
     invoke<string>("make_report", { request, spec, target }),
   newWindow: () => invoke<void>("new_window"),
+  /** Opens a new window holding the tab, placed at screen point `x`, `y` when given. */
+  moveTabToNewWindow: (tab: MovedTab, x?: number, y?: number) =>
+    invoke<void>("move_tab_to_new_window", { tab, x: x ?? null, y: y ?? null }),
+  /** The tab this window was opened for by moveTabToNewWindow, once. */
+  takeMovedTab: () => invoke<MovedTab | null>("take_moved_tab"),
   readBytes: async (path: string, offset: number, len: number) => {
     const b64 = await invoke<string>("read_bytes", { path, offset, len });
     const bin = atob(b64);
@@ -396,11 +520,22 @@ export const api = {
     return out;
   },
   hexAlign: (left: string, right: string, align: HexAlign) => invoke<HexAlignment>("hex_align", { left, right, align }),
+  /** Aligns edited Hex Compare buffers. */
+  hexAlignData: (left: Uint8Array, right: Uint8Array, align: HexAlign) =>
+    invoke<HexAlignment>("hex_align_data", { left: toBase64(left), right: toBase64(right), align }),
+  /** Saves bytes to a file, backing up the old file when `backup` is set. */
+  writeBytes: (f: { path: string; data: Uint8Array; backup: boolean; backupKind?: string; backupDir?: string | null }) =>
+    invoke<PathInfo>("write_bytes", { ...f, data: toBase64(f.data) }),
   pixCompare: (left: string, right: string, options: PixOptions, leftData?: string, rightData?: string) =>
     invoke<PixResult>("pix_compare", { left, right, options, leftData: leftData ?? null, rightData: rightData ?? null }),
   pixImage: (path: string) => invoke<string>("pix_image", { path }),
   compareTables: (left: string, right: string, options: TableOptions) =>
     invoke<TableResult>("compare_tables", { left, right, options }),
+  /** Compares edited rows (each side as read, header row included). */
+  compareTableData: (left: string[][], right: string[][], options: TableOptions) =>
+    invoke<TableResult>("compare_table_data", { left, right, options }),
+  saveTable: (path: string, rows: string[][], delimiter: string, quote: string, backup?: BackupSpec) =>
+    invoke<PathInfo>("save_table", { path, rows, delimiter, quote, backup: backup ?? null }),
   readDataUrl: (path: string) => invoke<{ url: string; size: number }>("read_data_url", { path }),
   quickCompare: (left: string, right: string, mode: string) => invoke<number>("quick_compare", { left, right, mode }),
   listSessions: () => invoke<Session[]>("list_sessions"),
@@ -473,6 +608,22 @@ export function dirname(p: string): string {
   if (i < 0) return "";
   if (i === 0) return t[0];
   return /^[A-Za-z]:$/.test(t.slice(0, i)) ? t.slice(0, i + 1) : t.slice(0, i);
+}
+
+/** Whether a path is an `sftp://user@host:port/path` URL (a file or folder on an SFTP server). */
+export const isRemotePath = (p: string) => /^sftp:\/\//i.test(p);
+
+/**
+ * A typed path as views keep it: an `sftp://` URL loses its password, which the engine keeps
+ * in memory for the connection, so tabs and saved sessions never hold it.
+ */
+export async function normalizePath(p: string): Promise<string> {
+  if (!isRemotePath(p)) return p;
+  try {
+    return (await api.pathInfo(p)).path;
+  } catch {
+    return p;
+  }
 }
 
 export function joinPath(root: string, rel: string): string {

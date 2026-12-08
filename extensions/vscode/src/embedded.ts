@@ -29,7 +29,7 @@ export interface EmbeddedHost {
 /** Whether VS Code wraps lines by default (`editor.wordWrap` other than "off"). */
 export const editorWordWrap = () => vscode.workspace.getConfiguration("editor").get<string>("wordWrap", "off") !== "off";
 
-const FOLDER_OPTION_NAMES: Record<string, string> = { respectGitignore: ".gitignore handling", detectMoves: "moved-file detection" };
+const FOLDER_OPTION_NAMES: Record<string, string> = { useGitignore: ".gitignore handling", detectMoves: "moved-file detection" };
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -547,6 +547,9 @@ export class EmbeddedPanel {
           left: requireAbsolute(args.left, "left folder"), right: requireAbsolute(args.right, "right folder"),
           options: await this.owner.folderOptions(requireObject(args.options, "folder options"))
         });
+      case "cancel_folder_comparison":
+        // The backend protocol has no cancel; the view stops waiting and ignores the late result.
+        return false;
       case "compare_items":
         return this.backendRequest("folder.compareItems", {
           left: requireAbsolute(args.left, "left folder"), right: requireAbsolute(args.right, "right folder"),

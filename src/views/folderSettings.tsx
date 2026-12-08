@@ -3,7 +3,7 @@
  * Name Filters, Other Filters and Misc, with a "Use for this view only /
  * Also update session defaults / Also update saved session" choice.
  */
-import { folderComparisonOnly, open as openDialog, unsupportedFolderOptions } from "../host";
+import { folderComparisonOnly, isEmbedded, open as openDialog, unsupportedFolderOptions } from "../host";
 import { createResource, createSignal, For, type JSX, Match, Show, Switch } from "solid-js";
 import { createStore, unwrap } from "solid-js/store";
 import { errText, fmtSize, type FolderOptions, type OtherFilter } from "../api";
@@ -110,7 +110,7 @@ export default function FolderSettingsDialog(props: {
   const [selFilter, setSelFilter] = createSignal(-1);
   const [selAlign, setSelAlign] = createSignal(-1);
   const [unsupported] = createResource(unsupportedFolderOptions, { initialValue: [] });
-  const off = (key: "respectGitignore" | "detectMoves") => unsupported().includes(key);
+  const off = (key: "useGitignore" | "detectMoves") => unsupported().includes(key);
 
   function build(): FolderOptions {
     const out = JSON.parse(JSON.stringify(unwrap(o))) as FolderOptions;
@@ -228,9 +228,6 @@ export default function FolderSettingsDialog(props: {
                 <label class="opt-check indent"><input type="radio" name="cm" disabled={!contentsOn()} checked={contentsMode() === "rules"} onChange={() => setContentsMode("rules")} /> Rules-based comparison</label>
                 {na("Override quick test results")}
                 {na("Compare versions")}
-                <label class="opt-check" classList={{ muted: off("detectMoves") }} title={off("detectMoves") ? OLD_ENGINE : "Left-only and right-only files with identical contents (size, CRC and bytes) are marked as moved or renamed."}>
-                  <input type="checkbox" disabled={off("detectMoves")} checked={!off("detectMoves") && o.detectMoves !== false} onChange={(e) => setO("detectMoves", e.currentTarget.checked)} /> Detect moved and renamed files
-                </label>
               </>,
             )}
           </Match>
@@ -255,10 +252,19 @@ export default function FolderSettingsDialog(props: {
               </>,
             )}
             {group("Archives",
-              <label class="opt-row muted" title="Not supported yet">
+              <label
+                class="opt-row"
+                classList={{ muted: isEmbedded() }}
+                title={isEmbedded() ? "Archives are shown as folders in the CompareCraft desktop app" : "Zip, jar, war and ear files. Items inside archives are read-only."}
+              >
                 Handle archives:{" "}
-                <select disabled>
-                  <option>As files always</option>
+                <select
+                  disabled={isEmbedded()}
+                  value={o.expandArchives && !isEmbedded() ? "folders" : "files"}
+                  onChange={(e) => setO("expandArchives", e.currentTarget.value === "folders")}
+                >
+                  <option value="files">As files</option>
+                  <option value="folders">As folders</option>
                 </select>
               </label>,
             )}
@@ -307,6 +313,18 @@ export default function FolderSettingsDialog(props: {
               </select>
               <button onClick={() => setPresetName("")}>Add To Presets…</button>
             </div>
+            {group("Reducing noise",
+              <>
+                <label class="opt-check" classList={{ muted: off("detectMoves") }} title={off("detectMoves") ? OLD_ENGINE : undefined}>
+                  <input type="checkbox" disabled={off("detectMoves")} checked={!off("detectMoves") && o.detectMoves !== false} onChange={(e) => setO("detectMoves", e.currentTarget.checked)} /> Detect moved and renamed files
+                </label>
+                <p class="muted small">One-sided files whose identical content sits at another path are marked as moved instead of counted as deleted plus added.</p>
+                <label class="opt-check" classList={{ muted: off("useGitignore") }} title={off("useGitignore") ? OLD_ENGINE : undefined}>
+                  <input type="checkbox" disabled={off("useGitignore")} checked={!off("useGitignore") && !!o.useGitignore} onChange={(e) => setO("useGitignore", e.currentTarget.checked)} /> Skip items excluded by .gitignore
+                </label>
+                <p class="muted small">Reads <code>.gitignore</code> files in both trees (nested files override their parents, <code>!</code> re-includes) and always skips the <code>.git</code> folder.</p>
+              </>,
+            )}
             <Show when={presetName() !== null}>
               {group("Add to presets",
                 <div class="opt-row">
@@ -352,9 +370,6 @@ export default function FolderSettingsDialog(props: {
             </div>
             <label class="opt-check">
               <input type="checkbox" checked={!!o.excludeHidden} onChange={(e) => setO("excludeHidden", e.currentTarget.checked)} /> Exclude protected operating system files (Recommended)
-            </label>
-            <label class="opt-check" classList={{ muted: off("respectGitignore") }} title={off("respectGitignore") ? OLD_ENGINE : "Items ignored by either side's .gitignore files (including the enclosing repository's) are excluded, as are .git folders."}>
-              <input type="checkbox" disabled={off("respectGitignore")} checked={!off("respectGitignore") && o.respectGitignore !== false} onChange={(e) => setO("respectGitignore", e.currentTarget.checked)} /> Respect .gitignore files
             </label>
             <Show when={editFilter()}>
               <OtherFilterEditor

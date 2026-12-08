@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "ui-test-page",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["exec", "vite", "--", "--config", "tests/ui/vite.config.ts"],
+      "port": 1430,
+      "url": "http://127.0.0.1:1430"
+    }
+  ]
+}

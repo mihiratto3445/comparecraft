@@ -69,10 +69,12 @@ nav:
       - Hex Compare: hex-compare.md
       - Picture Compare: picture-compare.md
       - Editing and patches: editing-and-patches.md
+      - Remote files (SFTP): remote-files.md
   - Working with CompareCraft:
       - Sessions: sessions.md
       - Filters: filters.md
       - Options: options.md
+      - File formats: file-formats.md
       - Settings and data: settings-and-data.md
       - Keyboard shortcuts: shortcuts.md
   - Automation:

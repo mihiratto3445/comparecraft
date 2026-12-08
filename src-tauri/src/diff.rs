@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::align;
+use crate::grammar::{self, Grammar, GrammarRule};
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 /// A "replacement" rule: text on either side that matches `from` is treated
 /// as `to` when lines are aligned, so such differences become unimportant.
@@ -34,7 +37,21 @@ pub struct Rules {
     pub use_closeness: bool,
     /// Never pair differing lines; show them as orphans instead.
     pub never_align_diffs: bool,
+    /// Lines present on one side only are always important, whatever their text.
+    pub orphans_important: bool,
+    /// Line ending differences (CRLF vs LF vs CR) are important differences.
+    pub compare_line_endings: bool,
+    /// Line ending of each file ("CRLF", "LF", "CR" or "Mixed"); used by `compare_line_endings`.
+    pub left_eol: String,
+    pub right_eol: String,
     pub replacements: Vec<Replacement>,
+    /// Grammar of the file format; its items named in `unimportant_items` are unimportant text.
+    pub grammar: Vec<GrammarRule>,
+    pub unimportant_items: Vec<String>,
+    /// Multi-line grammar items (block comments, strings) never continue onto the next line.
+    pub lines_independent: bool,
+    /// Fixed-width column data: in-line differences are compared character by character.
+    pub column_based: bool,
     #[serde(skip)]
     pub(crate) compiled: OnceLock<Vec<(regex::Regex, String)>>,
 }
@@ -51,7 +68,15 @@ impl Default for Rules {
             skew_tolerance: 2000,
             use_closeness: true,
             never_align_diffs: false,
+            orphans_important: false,
+            compare_line_endings: false,
+            left_eol: String::new(),
+            right_eol: String::new(),
             replacements: Vec::new(),
+            grammar: Vec::new(),
+            unimportant_items: Vec::new(),
+            lines_independent: false,
+            column_based: false,
             compiled: OnceLock::new(),
         }
     }
@@ -73,8 +98,20 @@ impl Rules {
             skew_tolerance: self.skew_tolerance.max(1),
             use_closeness: self.use_closeness,
             never_align_diffs: self.never_align_diffs,
-            orphans_always_sig: !self.ignore_blank_lines,
+            orphans_always_sig: self.orphans_always_important(),
         }
+    }
+
+    /// Orphan lines count as important even when their text is unimportant (blank lines included).
+    fn orphans_always_important(&self) -> bool {
+        self.orphans_important || !self.ignore_blank_lines
+    }
+
+    /// Whether every paired line differs in its line ending. Files with mixed line endings
+    /// are not compared, since only the file's overall style is known.
+    fn line_endings_differ(&self) -> bool {
+        let known = |e: &str| matches!(e, "CRLF" | "LF" | "CR");
+        self.compare_line_endings && known(&self.left_eol) && known(&self.right_eol) && self.left_eol != self.right_eol
     }
 
     fn apply_replacements(&self, line: &str) -> String {
@@ -166,6 +203,9 @@ pub struct Row {
     pub ls: Vec<[u32; 2]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rs: Vec<[u32; 2]>,
+    /// The row is unimportant only because of a replacement rule.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub p: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -262,6 +302,11 @@ pub fn tokenize(s: &str) -> Vec<&str> {
     out
 }
 
+/// One token per character (column-based data).
+fn char_tokens(s: &str) -> Vec<&str> {
+    s.char_indices().map(|(i, c)| &s[i..i + c.len_utf8()]).collect()
+}
+
 fn utf16_len(s: &str) -> u32 {
     s.encode_utf16().count() as u32
 }
@@ -271,8 +316,7 @@ pub fn intraline(a: &str, b: &str, rules: &Rules) -> (Vec<[u32; 2]>, Vec<[u32; 2
     if a.len() > 4000 || b.len() > 4000 {
         return (vec![[0, utf16_len(a)]], vec![[0, utf16_len(b)]]);
     }
-    let ta = tokenize(a);
-    let tb = tokenize(b);
+    let (ta, tb) = if rules.column_based { (char_tokens(a), char_tokens(b)) } else { (tokenize(a), tokenize(b)) };
     let key = |t: &&str| -> String {
         if t.trim().is_empty() && (rules.ignore_embedded_ws) {
             " ".into()
@@ -337,16 +381,53 @@ struct LineInfo {
     key: String,
     text: String,
     sig: bool,
+    /// The line without its unimportant grammar items.
+    stripped: Option<String>,
+    /// Grammar line weight ("low" / "high"), if any.
+    weight: Option<&'static str>,
+}
+
+/// The line with the characters flagged in `mask` removed.
+fn strip(line: &str, mask: &[bool]) -> String {
+    line.chars().zip(mask.iter().chain(std::iter::repeat(&false))).filter(|(_, m)| !**m).map(|(c, _)| c).collect()
 }
 
 fn line_infos(lines: &[String], rules: &Rules) -> Vec<LineInfo> {
+    let g = (!rules.grammar.is_empty()).then(|| Grammar::new(&rules.grammar));
+    let spans = g.as_ref().map(|g| g.scan(lines, rules.lines_independent));
+    let unimp: HashSet<&str> = rules.unimportant_items.iter().map(|s| s.as_str()).collect();
     lines
         .iter()
-        .map(|l| {
-            let (key, text) = important_text(l, rules);
-            LineInfo { sig: !key.is_empty(), key, text }
+        .enumerate()
+        .map(|(i, l)| {
+            let (stripped, weight) = match (&g, &spans) {
+                (Some(g), Some(sp)) => {
+                    let mask = grammar::unimportant_mask(l.chars().count(), &sp[i], &g.defs, &unimp);
+                    let w = match grammar::line_weight(l, &sp[i], &g.defs) {
+                        Some("low") => Some("low"),
+                        Some("high") => Some("high"),
+                        _ => None,
+                    };
+                    (mask.map(|m| strip(l, &m)), w)
+                }
+                _ => (None, None),
+            };
+            let (key, text) = important_text(stripped.as_deref().unwrap_or(l), rules);
+            LineInfo { sig: !key.is_empty(), key, text, stripped, weight }
         })
         .collect()
+}
+
+impl LineInfo {
+    fn source<'a>(&'a self, line: &'a str) -> &'a str {
+        self.stripped.as_deref().unwrap_or(line)
+    }
+}
+
+/// Important text key after replacements, of a line's important text.
+fn replaced_key(line: &str, info: &LineInfo, rules: &Rules) -> String {
+    let src: Cow<str> = Cow::Borrowed(info.source(line));
+    important_text(&rules.apply_replacements(&src), rules).0
 }
 
 /// Aligns two texts line by line and classifies each row.
@@ -376,13 +457,17 @@ fn align_infos(
             let key = if !info.sig {
                 line.clone()
             } else if has_reps {
-                important_text(&rules.apply_replacements(line), rules).0
+                replaced_key(line, info, rules)
             } else {
                 info.key.clone()
             };
             let n = ids.len() as u32 - 1;
             hash.push(*ids.entry(key).or_insert(n));
-            weight.push(align::weight_of(line.is_empty(), info.sig));
+            weight.push(match info.weight {
+                Some("low") if info.sig => 8,
+                Some("high") if info.sig => 140,
+                _ => align::weight_of(line.is_empty(), info.sig),
+            });
             full_len.push(line.len());
         }
         (hash, weight, full_len)
@@ -402,20 +487,22 @@ pub fn diff_lines(left: &[String], right: &[String], rules: &Rules) -> DiffResul
     let li = line_infos(left, rules);
     let ri = line_infos(right, rules);
     let pairs = align_infos(left, right, &li, &ri, rules);
-    let oas = !rules.ignore_blank_lines;
+    let oas = rules.orphans_always_important();
+    let eol_differs = rules.line_endings_differ();
     let has_reps = !rules.replacers().is_empty();
 
     let mut rows: Vec<Row> = Vec::with_capacity(pairs.len());
     for (l, r) in pairs {
+        let mut by_rep = false;
         let kind = match (l, r) {
+            (Some(_), Some(_)) if eol_differs => Kind::Changed,
             (Some(a), Some(b)) => {
                 if left[a] == right[b] {
                     Kind::Same
-                } else if li[a].key == ri[b].key
-                    || (has_reps
-                        && important_text(&rules.apply_replacements(&left[a]), rules).0
-                            == important_text(&rules.apply_replacements(&right[b]), rules).0)
-                {
+                } else if li[a].key == ri[b].key {
+                    Kind::Unimportant
+                } else if has_reps && replaced_key(&left[a], &li[a], rules) == replaced_key(&right[b], &ri[b], rules) {
+                    by_rep = true;
                     Kind::Unimportant
                 } else {
                     Kind::Changed
@@ -441,7 +528,7 @@ pub fn diff_lines(left: &[String], right: &[String], rules: &Rules) -> DiffResul
             (Some(a), Some(b), Kind::Changed | Kind::Unimportant) => intraline(&left[a], &right[b], rules),
             _ => (vec![], vec![]),
         };
-        rows.push(Row { l: l.map(|v| v as u32), r: r.map(|v| v as u32), k: kind, h: None, ls, rs });
+        rows.push(Row { l: l.map(|v| v as u32), r: r.map(|v| v as u32), k: kind, h: None, ls, rs, p: by_rep });
     }
 
     // Group contiguous non-same rows into hunks.
@@ -512,6 +599,29 @@ mod tests {
         assert_eq!(r.rows[1].k, Kind::Right);
         assert_eq!(r.important, 1);
     }
+    #[test]
+    fn orphans_important_is_separate_from_blank_lines() {
+        let kinds = |r: &Rules| diff_lines(&v(&["a", "b"]), &v(&["a", "", "b"]), r).rows.iter().map(|x| x.k).collect::<Vec<_>>();
+        assert!(kinds(&Rules::default()).contains(&Kind::Unimportant));
+        let orphans = Rules { orphans_important: true, ..Rules::default() };
+        assert!(kinds(&orphans).contains(&Kind::Right));
+        // Blank lines stay unimportant settings-wise; only the orphan rule made it important.
+        assert!(orphans.ignore_blank_lines);
+    }
+
+    #[test]
+    fn compare_line_endings_marks_paired_lines() {
+        let eols = |l: &str, r: &str, on: bool| Rules { compare_line_endings: on, left_eol: l.into(), right_eol: r.into(), ..Rules::default() };
+        let res = |r: &Rules| diff_lines(&v(&["a", "b"]), &v(&["a", "b"]), r);
+        assert!(res(&eols("CRLF", "LF", false)).identical);
+        let on = res(&eols("CRLF", "LF", true));
+        assert!(on.rows.iter().all(|x| x.k == Kind::Changed));
+        assert_eq!(on.important, 1);
+        assert!(res(&eols("LF", "LF", true)).identical);
+        // Mixed files are not compared by line ending.
+        assert!(res(&eols("Mixed", "LF", true)).identical);
+    }
+
 
     #[test]
     fn aligns_similar_lines_in_block() {
@@ -546,5 +656,37 @@ mod tests {
         assert_eq!(r.important, 0);
         let plain = diff_lines(&v(&["the colour"]), &v(&["the color"]), &Rules::default());
         assert_eq!(plain.important, 1);
+    }
+
+    fn c_grammar() -> Vec<GrammarRule> {
+        vec![
+            GrammarRule { name: "Comments".into(), kind: "line".into(), start: "//".into(), ..Default::default() },
+            GrammarRule { name: "Comments".into(), kind: "block".into(), start: "/*".into(), end: "*/".into(), ..Default::default() },
+            GrammarRule { name: "Braces".into(), kind: "regex".into(), pattern: r"^\s*[{}]\s*$".into(), weight: "low".into(), ..Default::default() },
+        ]
+    }
+
+    #[test]
+    fn unimportant_grammar_items() {
+        let rules = Rules { grammar: c_grammar(), unimportant_items: vec!["Comments".into()], ..Rules::default() };
+        let r = diff_lines(&v(&["x = 1; // one", "/* a", "b */", "y"]), &v(&["x = 1; // two", "y"]), &rules);
+        assert_eq!(r.important, 0, "{:?}", r.rows);
+        let plain = Rules { grammar: c_grammar(), ..Rules::default() };
+        assert!(diff_lines(&v(&["x = 1; // one"]), &v(&["x = 1; // two"]), &plain).important > 0);
+    }
+
+    #[test]
+    fn replacement_rows_are_flagged() {
+        let rules = Rules { replacements: vec![Replacement { from: "colour".into(), to: "color".into(), regex: false }], ..Rules::default() };
+        let r = diff_lines(&v(&["the colour", "a  b"]), &v(&["the color", "a b"]), &rules);
+        assert!(r.rows[0].p);
+        assert!(!r.rows[1].p);
+    }
+
+    #[test]
+    fn column_based_highlights_characters() {
+        let rules = Rules { column_based: true, ..Rules::default() };
+        let (l, r) = intraline("AB12", "AB13", &rules);
+        assert_eq!((l, r), (vec![[3, 4]], vec![[3, 4]]));
     }
 }

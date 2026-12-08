@@ -1,4 +1,5 @@
 pub mod align;
+pub mod archive;
 pub mod backend;
 pub mod cli;
 pub mod diff;
@@ -6,10 +7,13 @@ pub mod fileio;
 pub mod folder;
 pub mod folder_merge;
 pub mod fonts;
+pub mod grammar;
+pub mod formats;
 pub mod hex;
 pub mod merge;
 pub mod pix;
 pub mod quick;
+pub mod remote;
 pub mod report;
 pub mod script;
 pub mod sessions;
@@ -28,6 +32,9 @@ use tauri::{Emitter, Manager};
 
 struct Launch(Mutex<Option<cli::LaunchSpec>>);
 
+/// A tab dragged out of another window into this one (see `move_tab_to_new_window`).
+struct MovedTab(Mutex<Option<serde_json::Value>>);
+
 type CmdResult<T> = Result<T, String>;
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> CmdResult<T> + Send + 'static) -> CmdResult<T> {
@@ -43,14 +50,60 @@ fn take_launch_spec(state: tauri::State<Launch>) -> Option<cli::LaunchSpec> {
     state.0.lock().ok().and_then(|mut g| g.take())
 }
 
+/// Runs off the main thread: an `sftp://` path asks its server.
 #[tauri::command]
-fn path_info(path: String) -> fileio::PathInfo {
-    fileio::path_info(&path)
+async fn path_info(path: String) -> CmdResult<fileio::PathInfo> {
+    blocking(move || Ok(fileio::path_info(&path))).await
 }
 
 #[tauri::command]
 async fn load_text(path: String) -> CmdResult<fileio::TextFile> {
     blocking(move || fileio::load_text(&path).map_err(s)).await
+}
+
+/// Loads a text file with an explicit encoding (Session Settings › Format).
+#[tauri::command]
+async fn load_text_as(path: String, encoding: String) -> CmdResult<fileio::TextFile> {
+    blocking(move || fileio::load_text_as(&path, &encoding).map_err(s)).await
+}
+
+/// Loads a file through a file format's load conversion command (`%s` source, `%t` text output).
+#[tauri::command]
+async fn load_text_converted(path: String, command: String) -> CmdResult<fileio::TextFile> {
+    blocking(move || formats::convert_load(&path, &command).map_err(s)).await
+}
+
+/// Saves text through a file format's save conversion command (`%s` saved text, `%t` target).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn save_text_converted(path: String, lines: Vec<String>, encoding: String, bom: bool, eol: String, final_newline: bool, command: String) -> CmdResult<fileio::PathInfo> {
+    blocking(move || {
+        let tmp = std::env::temp_dir().join(format!("comparecraft-save-{}.txt", std::process::id()));
+        let tmp_s = tmp.to_string_lossy().into_owned();
+        fileio::save_text(&tmp_s, &lines, &encoding, bom, &eol, final_newline, None).map_err(s)?;
+        let res = formats::convert_save(&tmp, &path, &command).map_err(s);
+        let _ = std::fs::remove_file(&tmp);
+        res?;
+        Ok(fileio::path_info(&path))
+    })
+    .await
+}
+
+/// The built-in file formats (Tools › File Formats › Restore Defaults).
+#[tauri::command]
+fn builtin_file_formats() -> Vec<formats::FileFormat> {
+    formats::builtin()
+}
+
+/// Runs an external format's command (`%1`…`%4` file placeholders) and returns its exit code.
+#[tauri::command]
+async fn run_external(command: String, files: Vec<String>) -> CmdResult<i32> {
+    blocking(move || {
+        let names: Vec<String> = (1..=files.len()).map(|i| i.to_string()).collect();
+        let vars: Vec<(&str, &str)> = names.iter().map(|n| n.as_str()).zip(files.iter().map(|f| f.as_str())).collect();
+        formats::run(&command, &vars).map_err(s)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -89,23 +142,52 @@ async fn merge_texts(
     blocking(move || Ok(merge::merge3(&base, &left, &right, &rules))).await
 }
 
+/// Cancel flags of running folder comparisons, by request id.
+fn folder_cancels() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>> {
+    static CANCELS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = std::sync::OnceLock::new();
+    CANCELS.get_or_init(Default::default)
+}
+
 #[tauri::command]
 async fn compare_folders(window: tauri::WebviewWindow, left: String, right: String, options: folder::FolderOptions, request_id: Option<String>) -> CmdResult<folder::FolderResult> {
-    blocking(move || {
-        if let Some(request_id) = request_id {
-            folder::compare_folders_with_progress(&left, &right, &options, &|progress| {
-                let _ = window.emit_to(window.label(), "folder-comparison-progress", serde_json::json!({
-                    "requestId": request_id,
-                    "phase": progress.phase,
-                    "completed": progress.completed,
-                    "total": progress.total,
-                    "discovered": progress.discovered,
-                }));
-            }).map_err(s)
-        } else {
-            folder::compare_folders(&left, &right, &options).map_err(s)
+    let Some(request_id) = request_id else {
+        return blocking(move || folder::compare_folders(&left, &right, &options).map_err(s)).await;
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    folder_cancels().lock().unwrap_or_else(|p| p.into_inner()).insert(request_id.clone(), cancel.clone());
+    let id = request_id.clone();
+    let result = blocking(move || {
+        folder::compare_folders_cancellable(&left, &right, &options, Some(&|progress: folder::ComparisonProgress| {
+            let _ = window.emit_to(window.label(), "folder-comparison-progress", serde_json::json!({
+                "requestId": id,
+                "phase": progress.phase,
+                "completed": progress.completed,
+                "total": progress.total,
+                "discovered": progress.discovered,
+            }));
+        }), &cancel).map_err(s)
+    }).await;
+    folder_cancels().lock().unwrap_or_else(|p| p.into_inner()).remove(&request_id);
+    result
+}
+
+/// Stops the folder comparison started with `request_id` (toolbar Stop); a finished or unknown
+/// request is ignored. The comparison then fails with "Comparison stopped".
+#[tauri::command]
+fn cancel_folder_comparison(request_id: String) -> bool {
+    match folder_cancels().lock().unwrap_or_else(|p| p.into_inner()).get(&request_id) {
+        Some(flag) => {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
         }
-    }).await
+        None => false,
+    }
+}
+
+/// Whether a base folder can be changed, and why not (status under each folder pane).
+#[tauri::command]
+async fn folder_side_access(path: String) -> CmdResult<folder::SideAccess> {
+    blocking(move || Ok(folder::side_access(&path))).await
 }
 
 #[tauri::command]
@@ -246,6 +328,42 @@ fn new_window() -> CmdResult<()> {
     Ok(())
 }
 
+/// Names the file holding a tab moved into a new window; read once at startup and deleted.
+const MOVED_TAB_ENV: &str = "COMPARECRAFT_MOVED_TAB";
+
+/// Writes a moved tab (and the screen point the new window opens at) for another process to pick up.
+fn write_moved_tab(dir: &std::path::Path, tab: serde_json::Value, x: Option<f64>, y: Option<f64>) -> std::io::Result<std::path::PathBuf> {
+    let file = dir.join(format!("comparecraft-tab-{}-{}.json", std::process::id(), report::now_ms()));
+    std::fs::write(&file, serde_json::to_vec(&serde_json::json!({ "tab": tab, "x": x, "y": y }))?)?;
+    Ok(file)
+}
+
+/// Reads and deletes a moved-tab file. A file already taken (an inherited variable) gives `None`.
+fn read_moved_tab(file: &std::path::Path) -> Option<serde_json::Value> {
+    let data = std::fs::read(file).ok()?;
+    let _ = std::fs::remove_file(file);
+    serde_json::from_slice(&data).ok()
+}
+
+/// Opens a new application window holding `tab` (the frontend's serialized tab state), placed
+/// at the screen point `x`, `y` where the tab was dropped when given.
+#[tauri::command]
+fn move_tab_to_new_window(tab: serde_json::Value, x: Option<f64>, y: Option<f64>) -> CmdResult<()> {
+    let file = write_moved_tab(&std::env::temp_dir(), tab, x, y).map_err(s)?;
+    let exe = std::env::current_exe().map_err(s)?;
+    if let Err(e) = std::process::Command::new(exe).arg("-solo").env(MOVED_TAB_ENV, &file).spawn() {
+        let _ = std::fs::remove_file(&file);
+        return Err(s(e));
+    }
+    Ok(())
+}
+
+/// The tab this window was opened for by `move_tab_to_new_window`, once.
+#[tauri::command]
+fn take_moved_tab(state: tauri::State<MovedTab>) -> Option<serde_json::Value> {
+    state.0.lock().ok().and_then(|mut g| g.take()).map(|m| m["tab"].clone())
+}
+
 #[tauri::command]
 async fn item_info(paths: Vec<String>) -> CmdResult<Vec<folder::ItemInfo>> {
     blocking(move || Ok(paths.iter().map(|p| folder::item_info(std::path::Path::new(p))).collect())).await
@@ -291,6 +409,28 @@ async fn hex_align(left: String, right: String, align: hex::HexAlign) -> CmdResu
     blocking(move || hex::hex_align(&left, &right, align).map_err(s)).await
 }
 
+fn from_base64(data: &str) -> CmdResult<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| format!("Invalid byte data: {e}"))
+}
+
+/// Aligns edited Hex Compare buffers, sent as base64.
+#[tauri::command]
+async fn hex_align_data(left: String, right: String, align: hex::HexAlign) -> CmdResult<hex::HexAlignment> {
+    blocking(move || Ok(hex::align_buffers(&from_base64(&left)?, &from_base64(&right)?, align))).await
+}
+
+/// Saves bytes (base64) to a file, as Hex Compare does after editing.
+#[tauri::command]
+async fn write_bytes(path: String, data: String, backup: bool, backup_kind: Option<String>, backup_dir: Option<String>) -> CmdResult<fileio::PathInfo> {
+    blocking(move || {
+        let bytes = from_base64(&data)?;
+        let spec = backup.then(|| fileio::BackupSpec { kind: backup_kind.unwrap_or_default(), dir: backup_dir });
+        fileio::save_bytes(&path, &bytes, spec.as_ref()).map_err(s)?;
+        Ok(fileio::path_info(&path))
+    })
+    .await
+}
+
 #[tauri::command]
 async fn pix_compare(
     left: String,
@@ -312,6 +452,22 @@ async fn compare_tables(left: String, right: String, options: table::TableOption
     blocking(move || table::compare_tables(&left, &right, &options).map_err(s)).await
 }
 
+/// Compares edited table rows (each side's rows as read, header included).
+#[tauri::command]
+async fn compare_table_data(left: Vec<Vec<String>>, right: Vec<Vec<String>>, options: table::TableOptions) -> CmdResult<table::TableResult> {
+    blocking(move || Ok(table::compare_rows(left, right, &options))).await
+}
+
+/// Saves edited table rows as delimited text.
+#[tauri::command]
+async fn save_table(path: String, rows: Vec<Vec<String>>, delimiter: String, quote: String, backup: Option<fileio::BackupSpec>) -> CmdResult<fileio::PathInfo> {
+    blocking(move || {
+        table::save_table(&path, &rows, &delimiter, &quote, backup.as_ref()).map_err(s)?;
+        Ok(fileio::path_info(&path))
+    })
+    .await
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DataUrl {
@@ -322,7 +478,7 @@ struct DataUrl {
 #[tauri::command]
 async fn read_data_url(path: String) -> CmdResult<DataUrl> {
     blocking(move || {
-        let bytes = std::fs::read(&path).map_err(s)?;
+        let bytes = std::fs::read(archive::resolve(&path).map_err(s)?).map_err(s)?;
         let ext = std::path::Path::new(&path)
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -382,12 +538,20 @@ async fn load_settings() -> CmdResult<serde_json::Value> {
 
 #[tauri::command]
 async fn save_settings(settings: serde_json::Value) -> CmdResult<()> {
-    blocking(move || settings::save(&settings).map_err(s)).await
+    blocking(move || {
+        archive::configure(&settings);
+        settings::save(&settings).map_err(s)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn reset_settings() -> CmdResult<()> {
-    blocking(|| settings::reset().map_err(s)).await
+    blocking(|| {
+        archive::configure(&serde_json::Value::Null);
+        settings::reset().map_err(s)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -449,6 +613,8 @@ fn usage() -> &'static str {
 
 /// Runs the GUI. `spec` is the initial launch request resolved from the command line.
 pub fn run(spec: cli::LaunchSpec, solo: bool) {
+    let moved = std::env::var_os(MOVED_TAB_ENV).and_then(|f| read_moved_tab(std::path::Path::new(&f)));
+    let at = moved.as_ref().and_then(|m| Some((m["x"].as_f64()?, m["y"].as_f64()?)));
     let mut builder = tauri::Builder::default();
     if !solo {
         // Like the reference app, a second launch hands its request to the running instance.
@@ -471,14 +637,30 @@ pub fn run(spec: cli::LaunchSpec, solo: bool) {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(Launch(Mutex::new(Some(spec))))
+        .manage(MovedTab(Mutex::new(moved)))
+        .setup(move |app| {
+            // A tab dragged out of another window opens where it was dropped (a little up and left,
+            // so the pointer lands on the new window's tab bar).
+            if let (Some((x, y)), Some(w)) = (at, app.get_webview_window("main")) {
+                let _ = w.set_position(tauri::LogicalPosition::new((x - 80.0).max(0.0), (y - 40.0).max(0.0)));
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             take_launch_spec,
             path_info,
             load_text,
+            load_text_as,
+            load_text_converted,
+            save_text_converted,
+            builtin_file_formats,
+            run_external,
             save_text,
             diff_texts,
             merge_texts,
             compare_folders,
+            cancel_folder_comparison,
+            folder_side_access,
             plan_sync,
             compare_folder_merge,
             execute_actions,
@@ -486,11 +668,17 @@ pub fn run(spec: cli::LaunchSpec, solo: bool) {
             item_info,
             make_report,
             new_window,
+            move_tab_to_new_window,
+            take_moved_tab,
             read_bytes,
             hex_align,
+            hex_align_data,
+            write_bytes,
             pix_compare,
             pix_image,
             compare_tables,
+            compare_table_data,
+            save_table,
             read_data_url,
             quick_compare,
             list_sessions,
@@ -513,4 +701,23 @@ pub fn run(spec: cli::LaunchSpec, solo: bool) {
         ])
         .run(tauri::generate_context!())
         .expect("error while running CompareCraft");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_tab_round_trips_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let tab = serde_json::json!({ "kind": "text", "paths": ["a.txt", "b.txt"], "options": { "ignoreCase": true } });
+        let file = write_moved_tab(dir.path(), tab.clone(), Some(100.0), None).unwrap();
+        let read = read_moved_tab(&file).unwrap();
+        assert_eq!(read["tab"], tab);
+        assert_eq!(read["x"], 100.0);
+        assert!(read["y"].is_null());
+        // The file is gone, so a window started later with the inherited variable opens no tab.
+        assert!(!file.exists());
+        assert!(read_moved_tab(&file).is_none());
+    }
 }

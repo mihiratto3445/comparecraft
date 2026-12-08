@@ -2,7 +2,7 @@
   "name": "comparecraft",
   "displayName": "CompareCraft",
   "description": "Compare files, folders, editor text, and Git revisions in VS Code or your installed CompareCraft desktop app, and resolve Git conflicts with CompareCraft.",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "publisher": "MacrossPlusInc",
   "license": "MIT",
   "icon": "media/icon.png",

@@ -1,6 +1,7 @@
-import { folderComparisonOnly, listen, message, openDesktopFolder, open as openDialog } from "../host";
+import { folderComparisonOnly, isEmbedded, listen, message, openDesktopFolder, open as openDialog } from "../host";
 import { createEffect, createMemo, createSignal, For, Index, type JSX, on, onCleanup, onMount, Show } from "solid-js";
 import { createStore } from "solid-js/store";
+import { confirmArchiveWrites } from "../archiveWrites";
 import {
   api,
   errText,
@@ -14,20 +15,24 @@ import {
   type FolderResult,
   type FolderComparisonProgress,
   type Status,
+  type SideAccess,
   type ContentVerdict,
   type Summary,
   type ViewKind,
   type ReportRequest,
 } from "../api";
-import { Btn, editorRowHeight, Modal, PathBar, useViewport } from "../components/common";
+import { Btn, editorRowHeight, Modal, PathBar, usePaneFocus, useViewport } from "../components/common";
+import { Icon } from "../components/icons";
 import { FolderIcon } from "../components/FolderIcon";
 import { folderLooks, lookOf, type FolderLook } from "../folderLook";
 import { dropTarget, sideDrop } from "../fileDrop";
 import type { ComparisonListener } from "../comparisonStatus";
+import { listNavigator, type NavTarget } from "../fileNav";
 import { showContextMenu } from "../components/ContextMenu";
 import { externalCommands, shellWords, sideOf } from "../components/external";
 import { promptText } from "../components/Prompt";
-import { displayKeys, isEnabled, IS_MAC, registerCommands, type Command, type MenuRef } from "../commands";
+import { displayKeys, isEnabled, IS_MAC, registerCommands, type Command, type MenuEntry, type MenuRef } from "../commands";
+import { SplitBtn } from "../components/SplitBtn";
 import { backupSpec, comparisonPresetWarnings, rememberFilter, saveComparisonPresetSettings, setSetting, settings } from "../settings";
 import { BUILTIN_PRESETS, presetDescription, resolvePresetState, type ComparisonPreset, type ComparisonPresetState } from "../comparisonPresets";
 import ComparisonPresetToolbar from "../components/ComparisonPresetToolbar";
@@ -60,11 +65,11 @@ import {
 } from "./folderOps";
 
 /** Display filter status bits. */
-const BIT = { same: 0x1, leftOrphan: 0x4, rightOrphan: 0x8, leftNewer: 0x40, rightNewer: 0x80, diff: 0x200 } as const;
-const ALL_BITS = 0x2cd;
+const BIT = { same: 0x1, leftOrphan: 0x4, rightOrphan: 0x8, leftNewer: 0x40, rightNewer: 0x80, diff: 0x200, moved: 0x1000 } as const;
+const ALL_BITS = 0x12cd;
 /** Display filter favorites, in the order of the reference View menu. */
 const PRESETS: [string, number, string][] = [
-  ["all", 0x2cd, "Show All"],
+  ["all", ALL_BITS, "Show All"],
   ["diffs", 0x2cc, "Show Differences"],
   ["same", 0x1, "Show Same"],
   ["noorphans", 0x2c1, "Show No Orphans"],
@@ -76,6 +81,7 @@ const PRESETS: [string, number, string][] = [
   ["rnewerorph", 0x88, "Show Right Newer and Right Orphans"],
   ["lorphans", 0x4, "Show Left Orphans"],
   ["rorphans", 0x8, "Show Right Orphans"],
+  ["moved", BIT.moved, "Show Moved and Renamed"],
 ];
 const TOGGLES: [string, number, string][] = [
   ["tog-same", BIT.same, "Same"],
@@ -84,6 +90,7 @@ const TOGGLES: [string, number, string][] = [
   ["tog-lnewer", BIT.leftNewer, "Left Newer"],
   ["tog-rnewer", BIT.rightNewer, "Right Newer"],
   ["tog-diff", BIT.diff, "Differences (no newer side)"],
+  ["tog-moved", BIT.moved, "Moved and Renamed"],
 ];
 /** Folder handling (one radio group in the reference View menu). */
 type FolderMode = "showall" | "structure" | "filesonly" | "flatten";
@@ -103,11 +110,22 @@ export const defaultOptions = (): FolderOptions => ({
   exclude: ".git/;node_modules/",
   ignoreCaseNames: IS_WINDOWS || IS_MAC,
   followSymlinks: false,
-  respectGitignore: true,
   detectMoves: true,
+  useGitignore: false,
   ...(settings.folderDefaults ?? {}),
   align: [],
 });
+
+const READ_ONLY_VIEW: SideAccess = { editable: false, reason: "Read-only comparison view" };
+
+interface LogLine {
+  t: number;
+  text: string;
+  level: "info" | "error";
+}
+
+/** Log time stamp with the date, as the reference status log shows it. */
+const logTime = (t: number) => new Date(t).toLocaleString(undefined, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
 interface Flat {
   node: FNode;
@@ -115,7 +133,6 @@ interface Flat {
 }
 
 const STATUS_GLYPH: Record<string, string> = { same: "=", similar: "≈", diff: "≠", left: "◧", right: "◨", error: "!" };
-const MOVED_GLYPH = "⇌";
 /** Folder legend rows: content flags (newer 1, different 2, orphan 4, older 8, similar 16) and text class. */
 const LEGEND_FOLDERS: [number, string][] = [[0, ""], [1, "diff"], [3, "diff"], [5, "diff"], [9, "diff"], [4, "orphan"], [12, "orphan"], [8, "older"], [16, "similar"]];
 const other = (s: SideName): SideName => (s === "left" ? "right" : "left");
@@ -141,11 +158,43 @@ function globMatch(mask: string, name: string): boolean {
 /** Status bit of an item for the display filter. */
 function statusBit(n: FNode, st: Status, ignoreUnimportant: boolean): number {
   if (st === "same" || (st === "similar" && ignoreUnimportant)) return BIT.same;
-  if (st === "left") return BIT.leftOrphan;
-  if (st === "right") return BIT.rightOrphan;
+  if (st === "left") return BIT.leftOrphan | (n.moved ? BIT.moved : 0);
+  if (st === "right") return BIT.rightOrphan | (n.moved ? BIT.moved : 0);
   if (n.newer === "left") return BIT.leftNewer;
   if (n.newer === "right") return BIT.rightNewer;
   return BIT.diff;
+}
+
+/**
+ * Newest change below a node, per side: a differing file counts for its newer side and an orphan
+ * for the side it exists on (mirrors `newest_changes` in the comparison engine).
+ */
+function newestChanges(n: FNode): [number | null, number | null] {
+  const times: [number | null, number | null] = [null, null];
+  const add = (side: 0 | 1 | null, t: number | null | undefined) => {
+    if (side == null || t == null) return;
+    const cur = times[side];
+    if (cur == null || t > cur) times[side] = t;
+  };
+  for (const c of n.children ?? []) {
+    const [cl, cr] = newestChanges(c);
+    add(0, cl);
+    add(1, cr);
+    if (c.dir) continue;
+    if (c.status === "left") add(0, c.left?.modified);
+    else if (c.status === "right") add(1, c.right?.modified);
+    else if (c.status === "diff" && c.newer) add(c.newer === "left" ? 0 : 1, c.newer === "left" ? c.left?.modified : c.right?.modified);
+  }
+  return times;
+}
+
+/** Side holding a folder's newest change, so folders are colored by their content. */
+function contentNewer(n: FNode): "left" | "right" | undefined {
+  const [l, r] = newestChanges(n);
+  if (l != null && r != null) return l > r ? "left" : r > l ? "right" : undefined;
+  if (l != null) return "left";
+  if (r != null) return "right";
+  return undefined;
 }
 
 /** Status of a paired folder from its children (as the comparison engine computes it). */
@@ -157,30 +206,25 @@ function rollup(children: Status[]): Status {
 /** Recomputes paired-folder statuses and the summary after items were re-compared in place. */
 function recompute(root: FNode): Summary {
   const sum: Summary = { files: 0, same: 0, similar: 0, diff: 0, leftOnly: 0, rightOnly: 0, moved: 0, errors: 0 };
-  // Moved markers stay valid only while both files are still orphans pointing at each other.
-  const orphans = new Map<string, FNode>();
-  const index = (n: FNode) => {
-    n.children?.forEach(index);
-    if (!n.dir && !!n.left !== !!n.right) orphans.set(`${n.left ? "l" : "r"}:${n.rel}`, n);
-  };
-  index(root);
-  for (const n of orphans.values()) {
-    if (n.moved !== undefined && orphans.get(`${n.left ? "r" : "l"}:${n.moved}`)?.moved !== n.rel) delete n.moved;
-  }
   const walk = (n: FNode, top: boolean) => {
     n.children?.forEach((c) => walk(c, false));
     if (top) return;
     const paired = !!n.left && !!n.right;
     if (n.dir) {
       if (paired && n.error) sum.errors++;
-      else if (paired) n.status = rollup((n.children ?? []).map((c) => c.status));
+      else if (paired) {
+        n.status = rollup((n.children ?? []).map((c) => c.status));
+        n.newer = n.status === "diff" ? contentNewer(n) : undefined;
+      }
     } else if (!paired) {
       sum.files++;
-      if (n.moved !== undefined) {
-        if (n.left) sum.moved!++;
-      } else n.left ? sum.leftOnly++ : sum.rightOnly++;
+      // A move is one logical change and is not counted on both orphan sides.
+      if (n.moved) {
+        if (n.status === "left") sum.moved++;
+      } else {
+        n.left ? sum.leftOnly++ : sum.rightOnly++;
+      }
     } else {
-      delete n.moved;
       sum.files++;
       if (n.status === "same") sum.same++;
       else if (n.status === "similar") sum.similar++;
@@ -190,6 +234,7 @@ function recompute(root: FNode): Summary {
   };
   walk(root, true);
   root.status = rollup((root.children ?? []).map((c) => c.status));
+  root.newer = root.status === "diff" ? contentNewer(root) : undefined;
   return sum;
 }
 
@@ -233,17 +278,19 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     opts.flatten ? "flatten" : ((tab().options.folderMode as FolderMode | undefined) ?? "structure"),
   );
   const [ignoreUnimportant, setIgnoreUnimportant] = createSignal((tab().options.ignoreUnimportant as boolean | undefined) ?? true);
-  const [showMoved, setShowMoved] = createSignal((tab().options.showMoved as boolean | undefined) ?? true);
   const [suppress, setSuppress] = createSignal(false);
   const [peek, setPeek] = createSignal(false);
   const [viewSet, setViewSet] = createSignal<FolderViewSettings>({ ...defaultViewSettings(), ...((tab().options.folderView as Partial<FolderViewSettings> | undefined) ?? {}) });
-  const [logOpen, setLogOpen] = createSignal(false);
-  const [logLines, setLogLines] = createSignal<{ t: number; text: string }[]>([]);
-  const log = (text: string) => setLogLines((l) => [...l, { t: Date.now(), text }].slice(-Math.max(50, settings.logMaxMessages)));
+  const logOpen = () => settings.folderShowLog;
+  const setLogOpen = (open: boolean) => setSetting("folderShowLog", open);
+  const [logLines, setLogLines] = createSignal<LogLine[]>([]);
+  const log = (text: string, level: LogLine["level"] = "info") =>
+    setLogLines((l) => [...l, { t: Date.now(), text, level }].slice(-Math.max(50, settings.logMaxMessages)));
   const [sel, setSel] = createSignal<Set<string>>(new Set());
   const [anchor, setAnchor] = createSignal<string | null>(null);
-  // Side(s) the selection applies to: a click selects one side, Ctrl+click on the other side or Select All both.
+  // Selection may span both sides; focus separately identifies the pane that owns keyboard commands.
   const [selSide, setSelSide] = createSignal<SideName | "both">("left");
+  const paneFocus = usePaneFocus<SideName>("left");
   const [ignored, setIgnored] = createSignal<Set<string>>(new Set());
   const [history, setHistory] = createSignal<{ back: string[][]; fwd: string[][] }>({ back: [], fwd: [] });
   const [syncOpen, setSyncOpen] = createSignal(tab().kind === "sync");
@@ -314,13 +361,26 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     otherFilters: [...(opts.otherFilters ?? [])],
     flatten: folderMode() === "flatten",
     dotNamesFirst: viewSet().dotNameOrder === "inherit" ? settings.folderDotNamesFirst : viewSet().dotNameOrder === "first",
-    ...(suppress() || peek() ? { include: "*", exclude: "", includeFolders: "", otherFilters: [], excludeHidden: false, respectGitignore: false } : {}),
+    ...(suppress() || peek() ? { include: "*", exclude: "", includeFolders: "", otherFilters: [], excludeHidden: false } : {}),
+    // Items inside archives open only in the desktop app, so VS Code keeps archives as files.
+    ...(isEmbedded() ? { expandArchives: false } : {}),
   });
   const flatMode = () => folderMode() === "flatten";
+  /** Whether each side can be changed, for the status under each pane. */
+  const [access, setAccess] = createSignal<[SideAccess, SideAccess] | null>(null);
+  createEffect(on([left, right, () => result()], ([l, r]) => {
+    if (comparisonOnly) return setAccess([READ_ONLY_VIEW, READ_ONLY_VIEW]);
+    void Promise.all([l, r].map((p) => api.folderSideAccess(p).catch((e): SideAccess => ({ editable: false, reason: errText(e) }))))
+      .then(([a, b]) => { if (!disposed && l === left() && r === right()) setAccess([a, b]); });
+  }));
   let loadedOnce = false;
   let comparisonEpoch = 0;
   let disposed = false;
   let stopProgress: (() => void) | undefined;
+  /** Request id of the running comparison, for Stop. */
+  let runningRequest: string | undefined;
+  /** Base folders the shown result belongs to. */
+  let resultBases: [string, string] | undefined;
   const openedRows = new Map<string, number>();
   onCleanup(() => { disposed = true; stopProgress?.(); });
 
@@ -335,12 +395,15 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
       return;
     }
     const requestId = crypto.randomUUID();
+    runningRequest = requestId;
     let unlisten: (() => void) | undefined;
     const release = () => { const stop = unlisten; unlisten = undefined; stop?.(); };
     stopProgress = release;
     setBusy(true);
     setProgress({ requestId, phase: "scanning", completed: 0, total: null, discovered: 0 });
     setError("");
+    const started = performance.now();
+    log(`Load comparison: ${left()} <-> ${right()}`);
     try {
       unlisten = await listen<FolderComparisonProgress>("folder-comparison-progress", ({ payload }) => {
         if (!disposed && epoch === comparisonEpoch && payload.requestId === requestId) setProgress(payload);
@@ -349,24 +412,47 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
       const r = await api.compareFolders(left(), right(), compareOptions(), unlisten ? requestId : undefined);
       if (disposed || epoch !== comparisonEpoch) return;
       setResult(r);
+      resultBases = [left(), right()];
       if (!loadedOnce) {
         loadedOnce = true;
         if (tab().expandAll) expandAll(r.root);
         else if (viewSet().expandOnLoad) expandAll(r.root, viewSet().expandDiffsOnly);
       }
-      log(`Compared ${left()} ↔ ${right()}: ${r.summary.files} files, ${r.summary.diff} different, ${r.summary.leftOnly + r.summary.rightOnly} orphans${r.summary.moved ? `, ${r.summary.moved} moved` : ""}`);
+      log(`Comparison finished in ${((performance.now() - started) / 1000).toFixed(1)} s: ${r.summary.files} files, ${r.summary.same} same, ${r.summary.diff} different, ${r.summary.leftOnly} left orphans, ${r.summary.rightOnly} right orphans${r.summary.errors ? `, ${r.summary.errors} errors` : ""}`);
     } catch (e) {
       if (disposed || epoch !== comparisonEpoch) return;
       setError(errText(e));
+      log(`Comparison failed: ${errText(e)}`, "error");
       setResult(null);
     } finally {
       release();
       if (stopProgress === release) stopProgress = undefined;
+      if (runningRequest === requestId) runningRequest = undefined;
       if (!disposed && epoch === comparisonEpoch) {
         setBusy(false);
         setProgress(null);
       }
     }
+  }
+
+  /**
+   * Stops the running comparison: the engine is told to stop, and the view stops waiting for it
+   * at once. The previous result stays when it is for the same folders.
+   */
+  function stopComparison() {
+    if (!busy()) return;
+    const id = runningRequest;
+    comparisonEpoch++;
+    stopProgress?.();
+    stopProgress = undefined;
+    runningRequest = undefined;
+    if (id) void api.cancelFolderComparison(id).catch(() => false);
+    setBusy(false);
+    setProgress(null);
+    const same = resultBases?.[0] === left() && resultBases?.[1] === right();
+    if (!same) setResult(null);
+    log(same ? "Comparison stopped; showing the previous result." : "Comparison stopped.");
+    setMessageRaw("Comparison stopped.");
   }
 
   onMount(async () => {
@@ -420,12 +506,42 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
   }
   const saveViewState = () =>
     updateTab(tab().id, {
-      options: { ...tab().options, displayFilter: mask(), folderMode: folderMode(), ignoreUnimportant: ignoreUnimportant(), showMoved: showMoved(), folderView: { ...viewSet() } },
+      options: { ...tab().options, displayFilter: mask(), folderMode: folderMode(), ignoreUnimportant: ignoreUnimportant(), folderView: { ...viewSet() } },
     });
   createEffect(on([mask, folderMode, ignoreUnimportant, viewSet], saveViewState, { defer: true }));
 
+  async function copyLog() {
+    const text = logLines().map((l) => `${logTime(l.t)}  ${l.text}`).join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setMessageRaw(`Copied ${logLines().length} log message(s) to the clipboard.`);
+    } catch (e) {
+      setMessage(`Copy log failed: ${errText(e)}`);
+    }
+  }
+  /** Drags the log pane's top edge to resize it. */
+  function resizeLog(e: PointerEvent) {
+    e.preventDefault();
+    const y0 = e.clientY, h0 = settings.folderLogHeight;
+    const move = (ev: PointerEvent) => setSetting("folderLogHeight", Math.round(Math.min(window.innerHeight * 0.6, Math.max(48, h0 + y0 - ev.clientY))));
+    const up = () => (window.removeEventListener("pointermove", move), window.removeEventListener("pointerup", up));
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  /** The Diffs drop-down: every display-filter favorite except All and Same. */
+  const DIFF_PRESETS = PRESETS.filter(([id]) => id !== "all" && id !== "same");
+  const diffPreset = () => DIFF_PRESETS.find((p) => p[1] === mask());
+  const diffMenu = (): MenuEntry[] => DIFF_PRESETS.map(([id, bits, label]): Command => ({
+    id: `tb-show-${id}`, menu: "View", label, checked: () => !suppress() && mask() === bits, run: () => setMask(bits),
+  }));
+  const structureMenu = (): MenuEntry[] => FOLDER_MODES.map(([m, label]): Command => ({
+    id: `tb-mode-${m}`, menu: "View", label, checked: () => folderMode() === m, enabled: () => !busy(), run: () => setFolderMode(m),
+  }));
+
   function setFolderMode(m: FolderMode) {
     const wasFlat = flatMode();
+    if (m !== folderMode()) log(`Folder structure: ${FOLDER_MODES.find((f) => f[0] === m)![1]}`);
     setFolderModeRaw(m);
     setOpts("flatten", m === "flatten");
     saveOpts();
@@ -502,8 +618,6 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     const look = looks().get(n.rel)?.[side];
     return look && !settings.folderColorFolders ? { ...SAME_LOOK, text: look.text } : look;
   };
-  /** Orphan file paired with an identical orphan on the other side. */
-  const isMoved = (n: FNode) => !n.dir && n.moved !== undefined && (statusOf(n) === "left" || statusOf(n) === "right");
 
   const flat = createMemo<Flat[]>(() => {
     const r = result();
@@ -511,11 +625,10 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     const m = suppress() ? ALL_BITS : mask();
     const mode = folderMode();
     const iu = ignoreUnimportant();
-    const sm = showMoved() || suppress();
     const exp = expanded();
     const out: Flat[] = [];
     const memo = new Map<FNode, boolean>();
-    const matchesSelf = (n: FNode) => (sm || !isMoved(n)) && (statusBit(n, statusOf(n), iu) & m) !== 0;
+    const matchesSelf = (n: FNode) => (statusBit(n, statusOf(n), iu) & m) !== 0;
     // Files match by status; folders as set by the folder handling mode.
     const visibleNode = (n: FNode): boolean => {
       const hit = memo.get(n);
@@ -618,6 +731,7 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
 
   function click(e: MouseEvent, rel: string, index: number) {
     const side: SideName = sideOf(e) === 0 ? "left" : "right";
+    paneFocus.focus(side, scroller);
     // Right-click keeps an existing selection on that side so its popup acts on all of it.
     if (e.button === 2 && sel().has(rel) && (selSide() === "both" || selSide() === side)) return;
     if (e.button === 2) {
@@ -666,10 +780,34 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     if (n.dir) return void openTab({ kind: kind ?? "folder", paths, options: { folder: { ...JSON.parse(JSON.stringify(opts)), align: [] } } });
     openFile(paths, kind, n);
   }
+  /** Files that differ (or exist on one side only), in tree order: the Next Difference Files list. */
+  function diffFiles(): NavTarget[] {
+    const r = result();
+    if (!r) return [];
+    const out: NavTarget[] = [];
+    const walk = (n: FNode) => {
+      if (!n.dir) {
+        const st = statusOf(n);
+        if (st === "diff" || st === "left" || st === "right") {
+          const paths = [n.left ? sidePath(n, "left") : "", n.right ? sidePath(n, "right") : ""];
+          out.push({ paths, onComparison: listenerFor(n, paths) });
+        }
+        return;
+      }
+      (n.children ?? []).forEach(walk);
+    };
+    (r.root.children ?? []).forEach(walk);
+    return out;
+  }
+  const fileNav = listNavigator("Folder Compare", diffFiles);
   function openFile(paths: string[], kind?: ViewKind, node?: FNode) {
     const n = node ?? (effSel().length === 1 ? effSel()[0] : undefined);
+    void openAuto(paths, kind, n ? listenerFor(n, paths) : undefined, fileNav).catch((e) => setMessage(`Open comparison failed: ${errText(e)}`));
+  }
+  /** Updates the row of `n` when the file view opened for it finishes comparing. */
+  function listenerFor(n: FNode, paths: string[]): ComparisonListener | undefined {
     let onComparison: ComparisonListener | undefined;
-    if (n && !n.dir && n.left && n.right && paths[0] === sidePath(n, "left") && paths[1] === sidePath(n, "right")) {
+    if (!n.dir && n.left && n.right && paths[0] === sidePath(n, "left") && paths[1] === sidePath(n, "right")) {
       const rel = n.rel;
       const epoch = comparisonEpoch;
       const bases = [left(), right()];
@@ -720,7 +858,7 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
         });
       };
     }
-    void openAuto(paths, kind, onComparison).catch((e) => setMessage(`Open comparison failed: ${errText(e)}`));
+    return onComparison;
   }
   function activate(n: FNode) {
     if (n.dir) return toggle(n.rel);
@@ -831,8 +969,10 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
 
   /* ---------- File operations ---------- */
 
-  async function execute(actions: Action[], useTrash = true) {
-    if (!actions.length) return setMessage("Nothing to do.");
+  async function execute(planned: Action[], useTrash = true) {
+    if (!planned.length) return setMessage("Nothing to do.");
+    const actions = await confirmArchiveWrites(planned);
+    if (!actions) return;
     setBusy(true);
     try {
       report(await api.executeActions(actions, useTrash, backupSpec(settings.backupOnCopy)));
@@ -1040,6 +1180,12 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
   function addExcludes(masks: string[]) {
     const cur = opts.exclude.split(";").map((m) => m.trim()).filter(Boolean);
     setOpts("exclude", [...cur, ...masks.filter((m) => !cur.includes(m))].join(";"));
+    saveOpts();
+    setSel(new Set<string>());
+    void refresh();
+  }
+  function toggleGitignore() {
+    setOpts("useGitignore", !opts.useGitignore);
     saveOpts();
     setSel(new Set<string>());
     void refresh();
@@ -1325,7 +1471,11 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
       // Land on the side that has an item, so actions apply to something.
       const n = rows[i].node;
       const s = selSide();
-      if (s !== "both" && !n[s]) setSelSide(s === "left" ? "right" : "left");
+      if (s !== "both" && !n[s]) {
+        const next = s === "left" ? "right" : "left";
+        setSelSide(next);
+        paneFocus.focus(next, scroller);
+      }
     }
     setAnchor(rel);
     const top = i * editorRowHeight();
@@ -1657,8 +1807,8 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     // Edit
     { id: "expand", menu: "Edit", group: "tree", label: "Expand All", enabled: () => !!result(), run: () => expandAll() },
     { id: "collapse", menu: "Edit", group: "tree", label: "Collapse All", run: () => setExpanded(new Set<string>()) },
-    { id: "select-all", menu: "Edit", group: "sel", label: "Select All", keys: "Ctrl+A", run: () => selectWhere(() => true, "both") },
-    { id: "select-files", menu: "Edit", group: "sel", label: "Select All Files", keys: "Shift+Ctrl+A", run: () => selectWhere((n) => !n.dir, "both") },
+    { id: "select-all", menu: "Edit", group: "sel", label: "Select All", keys: "Ctrl+A", run: () => selectWhere(() => true, paneFocus.focused()) },
+    { id: "select-files", menu: "Edit", group: "sel", label: "Select All Files", keys: "Shift+Ctrl+A", run: () => selectWhere((n) => !n.dir, paneFocus.focused()) },
     { id: "select-newer", menu: "Edit", group: "sel", label: "Select Newer", submenu: () => ["newer-left", "newer-right", "newer-both"], run: () => {} },
     { id: "newer-left", menu: "Edit", hidden: true, label: "Left", run: () => selectWhere((n) => statusOf(n) === "diff" && n.newer === "left", "left") },
     { id: "newer-right", menu: "Edit", hidden: true, label: "Right", run: () => selectWhere((n) => statusOf(n) === "diff" && n.newer === "right", "right") },
@@ -1682,7 +1832,7 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     {
       id: "show-favorites", menu: "View", group: "filters", label: "Show",
       submenu: () => ["show-all", "show-diffs", "show-same", "show-noorphans", "show-diffsnoorph", "show-orphans", "-",
-        "show-lnewer", "show-rnewer", "show-lnewerorph", "show-rnewerorph", "show-lorphans", "show-rorphans"],
+        "show-lnewer", "show-rnewer", "show-lnewerorph", "show-rnewerorph", "show-lorphans", "show-rorphans", "show-moved"],
       run: () => {},
     },
     ...PRESETS.map(presetCmd),
@@ -1690,7 +1840,6 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     { id: "show-diffs-key", menu: "View", hidden: true, label: "Show Differences", keys: "Ctrl+2", run: () => setMask(0x2cc) },
     { id: "show-same-key", menu: "View", hidden: true, label: "Show Same", keys: "Ctrl+3", run: () => setMask(0x1) },
     ...TOGGLES.map(toggleCmd),
-    { id: "tog-moved", menu: "View", group: "toggles", label: "Moved and Renamed Files", checked: showMoved, run: () => setShowMoved(!showMoved()) },
     { id: "suppress-filters", menu: "View", group: "suppress", label: "Suppress Filters", checked: suppress, run: toggleSuppress },
     { id: "ignore-unimportant", menu: "View", group: "suppress", label: "Ignore Unimportant Differences", checked: ignoreUnimportant, run: () => setIgnoreUnimportant(!ignoreUnimportant()) },
     ...FOLDER_MODES.map(modeCmd),
@@ -1700,6 +1849,7 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     { id: "col-size", menu: "View", hidden: true, label: "Size", checked: () => settings.folderColumns.size, run: () => setSetting("folderColumns", { ...settings.folderColumns, size: !settings.folderColumns.size }) },
     { id: "col-modified", menu: "View", hidden: true, label: "Modified", checked: () => settings.folderColumns.modified, run: () => setSetting("folderColumns", { ...settings.folderColumns, modified: !settings.folderColumns.modified }) },
     { id: "legend", menu: "View", group: "panes", label: "Legend", keys: "Ctrl+Alt+L", run: () => setLegend(true) },
+    { id: "stop", menu: "Actions", group: "stop", label: "Stop", enabled: busy, run: stopComparison },
     { id: "log", menu: "View", group: "panes", label: "Log", checked: logOpen, run: () => setLogOpen(!logOpen()) },
     { id: "expand-all", menu: "View", group: "expand", label: "Expand All", run: () => expandAll() },
     { id: "collapse-all", menu: "View", group: "expand", label: "Collapse All", run: () => setExpanded(new Set<string>()) },
@@ -1715,8 +1865,8 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
     { id: "last", menu: "Search", hidden: true, label: "Last Row", keys: "End", run: () => selectIndex(flat().length - 1) },
     // Enter runs the bold default item: open/close a single folder, otherwise open.
     { id: "activate", menu: "Actions", hidden: true, label: "Open", keys: "Enter", enabled: () => effSel().length > 0, run: () => (singleFolder() ? toggle(single()!.rel) : openSelected()) },
-    { id: "side-left", menu: "Search", hidden: true, label: "Select Left Side", keys: "Ctrl+Left", run: () => setSelSide("left") },
-    { id: "side-right", menu: "Search", hidden: true, label: "Select Right Side", keys: "Ctrl+Right", run: () => setSelSide("right") },
+    { id: "side-left", menu: "Search", hidden: true, label: "Select Left Side", keys: "Ctrl+Left", run: () => (paneFocus.focus("left", scroller), setSelSide("left")) },
+    { id: "side-right", menu: "Search", hidden: true, label: "Select Right Side", keys: "Ctrl+Right", run: () => (paneFocus.focus("right", scroller), setSelSide("right")) },
     {
       id: "expand-one", menu: "Edit", hidden: true, label: "Expand Folder", keys: "Right",
       run: () => { const n = flat()[cursor()]?.node; if (n?.dir && !expanded().has(n.rel)) toggle(n.rel); },
@@ -1761,7 +1911,7 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
       const l = look();
       if (l) return TONE_CLASS[l.main];
       const st = statusOf(n);
-      if (st === "left" || st === "right") return isMoved(n) ? "orphan moved" : "orphan";
+      if (st === "left" || st === "right") return "orphan";
       if (st === "diff") return n.newer ? (n.newer === side ? "newer" : "older") : "diff";
       if (st === "similar") return "similar";
       if (st === "error") return "error";
@@ -1771,12 +1921,21 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
       <div
         class={`fside ${cls()}`}
         classList={{ selc: sel().has(n.rel) && sidesOn().includes(side), ign: ignored().has(n.rel), cto: cmpFrom()?.rel === n.rel && cmpFrom()?.side === side }}
+        {...paneFocus.paneProps(side, { tabIndex: -1, target: () => scroller, preventDefault: true })}
         title={look() ? `${n.rel}\n${look()!.text}` : undefined}
       >
         <span class="fname" style={{ "padding-left": `${depth * 16 + 4}px` }}>
           <Show when={s}>
-            <Show when={n.dir} fallback={<span class="ficon">📄</span>}>
-              <span class="twisty" onMouseDown={(e) => e.stopPropagation()} onClick={(e) => (e.stopPropagation(), toggle(n.rel))}>
+            <Show when={n.dir} fallback={<Icon name="file" size={15} class="ficon" />}>
+              <span
+                class="twisty"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  paneFocus.focus(side, scroller);
+                }}
+                onClick={(e) => (e.stopPropagation(), toggle(n.rel))}
+              >
                 {expanded().has(n.rel) ? "▾" : "▸"}
               </span>
               <FolderIcon main={look()?.main ?? "same"} second={look()?.second} />
@@ -1785,6 +1944,11 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
           {s?.name ?? ""}
           <Show when={s && flatMode() && (side === "left" ? n.leftPath : n.rightPath)?.includes("/")}>
             <span class="fdir"> — {parentRel((side === "left" ? n.leftPath : n.rightPath)!)}</span>
+          </Show>
+          <Show when={s && n.moved}>
+            <span class="fdir" title={`Identical content exists at ${n.moved}`}>
+              {" "}{statusOf(n) === "left" ? "→" : "←"} {n.moved}
+            </span>
           </Show>
         </span>
         <Show when={settings.folderColumns.size}>
@@ -1806,23 +1970,20 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
         <div class="filterbar" role="note">
           <span>Folder comparison reads saved files on disk.</span>
           <span class="spacer" />
-          <Btn title="Open Folder Comparison in Desktop App" onClick={desktopFolder} disabled={!left() || !right()}>Open in Desktop App</Btn>
+          <Btn icon="desktop" title="Open Folder Comparison in Desktop App" onClick={desktopFolder} disabled={!left() || !right()}>Open in Desktop App</Btn>
         </div>
       </Show>
       <div class="toolbar">
-        <Btn title="Expand all" onClick={() => expandAll()} disabled={!result()}>⊞ Expand</Btn>
-        <Btn title="Collapse all" onClick={() => setExpanded(new Set<string>())}>⊟ Collapse</Btn>
-        <span class="sep" />
-        <div class="seg">
-          {([[ALL_BITS, "All"], [0x2cc, "Diffs"], [0x1, "Same"], [0xc, "Orphans"], [0x2c1, "No Orphans"]] as [number, string][]).map(([bits, label]) => (
-            <Btn title={PRESETS.find((p) => p[1] === bits)![2]} active={!suppress() && mask() === bits} onClick={() => setMask(bits)}>
-              {label}
-            </Btn>
-          ))}
-        </div>
-        <Btn title="Show orphan files that were moved or renamed (identical contents on the other side)" active={showMoved()} onClick={() => setShowMoved(!showMoved())}>
-          {MOVED_GLYPH} Moved
-        </Btn>
+        <Btn icon="all" title="Show All" active={!suppress() && mask() === ALL_BITS} onClick={() => setMask(ALL_BITS)}>All</Btn>
+        <SplitBtn scope={tab().id} label="Diffs" icon="diffs" menuLabel="More display filters"
+          title={diffPreset() ? diffPreset()![2] : "Show Differences"} active={!suppress() && !!diffPreset()}
+          onClick={() => setMask(0x2cc)} items={diffMenu} />
+        <Btn icon="same" title="Show Same" active={!suppress() && mask() === BIT.same} onClick={() => setMask(BIT.same)}>Same</Btn>
+        <SplitBtn scope={tab().id} label="Structure" icon="structure" menuLabel="Folder structure mode"
+          title={FOLDER_MODES.find((m) => m[0] === folderMode())![1]} active={folderMode() === "structure"} disabled={busy()}
+          onClick={() => setFolderMode("structure")} items={structureMenu} />
+        <Btn icon="minor" title="Ignore Unimportant Differences (treat minor differences as same)" active={ignoreUnimportant()} onClick={() => setIgnoreUnimportant(!ignoreUnimportant())}>Minor</Btn>
+        <Btn icon="rules" title="Comparison rules (Session Settings)" onClick={() => settingsDialog("comparison")}>Rules</Btn>
         <span class="sep" />
         <ComparisonPresetToolbar scope={tab().id} active={activePreset()} library={settings.comparisonPresets.library}
           pins={pinnedPresets()} disabledReason={presetDisabledReason} onChoose={choosePreset}
@@ -1830,18 +1991,20 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
           onDialog={() => runCmd("compare-contents")} dialogEnabled={cmdOn("compare-contents")} />
         <span class="sep" />
         <Show when={!comparisonOnly}>
-        <Btn title="Copy to Left" kbd={displayKeys("Ctrl+L")} onClick={() => runCmd("copy-left")} disabled={!cmdOn("copy-left")}>⇐ Copy</Btn>
-        <Btn title="Copy to Right" kbd={displayKeys("Ctrl+R")} onClick={() => runCmd("copy-right")} disabled={!cmdOn("copy-right")}>Copy ⇒</Btn>
-        <Btn title="Delete…" kbd={displayKeys("Del")} onClick={() => runCmd("delete")} disabled={!cmdOn("delete")}>🗑 Delete</Btn>
+        <Btn icon="copyLeft" title="Copy to Left" kbd={displayKeys("Ctrl+L")} onClick={() => runCmd("copy-left")} disabled={!cmdOn("copy-left")}>Copy Left</Btn>
+        <Btn icon="copyRight" title="Copy to Right" kbd={displayKeys("Ctrl+R")} onClick={() => runCmd("copy-right")} disabled={!cmdOn("copy-right")}>Copy Right</Btn>
+        <Btn icon="delete" title="Delete…" kbd={displayKeys("Del")} onClick={() => runCmd("delete")} disabled={!cmdOn("delete")}>Delete</Btn>
         <span class="sep" />
-        <Btn title="Synchronize folders" onClick={() => openSync()} disabled={!result()}>⇆ Sync…</Btn>
+        <Btn icon="sync" title="Synchronize folders" onClick={() => openSync()} disabled={!result()}>Sync…</Btn>
         </Show>
-        <Btn title="Comparison rules (Session Settings)" onClick={() => settingsDialog("comparison")}>⚖ Rules</Btn>
-        <Btn title="Swap sides" onClick={swap}>⇄ Swap</Btn>
-        <Btn title="Refresh" kbd="F5" onClick={refresh}>⟳ Refresh</Btn>
+        <span class="sep" />
+        <Btn icon="expand" title="Expand all" onClick={() => expandAll()} disabled={!result()}>Expand</Btn>
+        <Btn icon="collapse" title="Collapse all" onClick={() => setExpanded(new Set<string>())}>Collapse</Btn>
+        <Btn icon="swap" title="Swap sides" onClick={swap}>Swap</Btn>
+        <Btn icon="refresh" title="Refresh" kbd="F5" onClick={refresh}>Refresh</Btn>
+        <Btn icon="stop" title="Stop the running comparison" onClick={stopComparison} disabled={!busy()}>Stop</Btn>
         <SessionSaveButton tab={tab()} onSave={saveSession} />
-      </div>
-      <div class="filterbar">
+        <div class="toolbar-filters" role="group" aria-label="File filters" data-toolbar-wrap="true">
         <label class="filter-combo" title="File filters: masks separated by ';'. Prefix a mask with '-' to exclude it; end it with '/' for folders.">
           Filters:
           <input
@@ -1859,8 +2022,9 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
             <For each={[...new Set([...settings.filterHistory, ...settings.filterPresets.map((p) => p.mask)])]}>{(f) => <option value={f} />}</For>
           </datalist>
         </label>
-        <Btn title="Edit file filters (Session Settings › Name Filters)" onClick={() => settingsDialog("names")}>⛃ Filters</Btn>
-        <Btn title="Peek: temporarily show items excluded by the file filters" active={peek()} onClick={togglePeek}>👁 Peek</Btn>
+        <Btn icon="filters" title="Edit file filters (Session Settings › Name Filters)" onClick={() => settingsDialog("names")}>Filters</Btn>
+        <Btn icon="peek" title="Peek: temporarily show items excluded by the file filters" active={peek()} onClick={togglePeek}>Peek</Btn>
+        <Btn icon="gitignore" title="Skip items excluded by .gitignore files (and always skip .git)" active={!!opts.useGitignore} onClick={toggleGitignore}>.gitignore</Btn>
         <Show when={suppress() || peek()}>
           <span class="badge warn">{suppress() ? "Filters suppressed" : "Peeking at excluded items"}</span>
         </Show>
@@ -1870,10 +2034,10 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
         <Show when={folderMode() === "flatten"}>
           <span class="badge">Ignoring folder structure</span>
         </Show>
-        <span class="spacer" />
         <Show when={mask() !== ALL_BITS && !suppress()}>
           <span class="muted small">{PRESETS.find((p) => p[1] === mask())?.[2] ?? "Custom display filter"}</span>
         </Show>
+        </div>
       </div>
       <div class="paths two">
         <PathBar side={0} folder value={left()} title={tab().titles?.[0]} onCommit={(p) => setPath(0, p)} />
@@ -1923,15 +2087,19 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
         class="fscroll"
         classList={{ picking: !!cmpFrom() }}
         ref={scroller}
+        tabIndex={0}
+        {...paneFocus.sharedPaneProps()}
         onMouseDown={(e) => {
           // A click on the empty area clears the selection; New Folder then targets the clicked side's base folder.
           if (e.target === e.currentTarget || (e.target as HTMLElement).dataset.filler) {
+            const side: SideName = sideOf(e) === 0 ? "left" : "right";
+            paneFocus.focus(side, scroller);
             setSel(new Set<string>());
-            setSelSide(sideOf(e) === 0 ? "left" : "right");
+            setSelSide(side);
           }
         }}
         onContextMenu={(e) => showContextMenu(e, tab().id, BACKGROUND_MENU)}
-        onScroll={(e) => vp.setScrollTop(e.currentTarget.scrollTop)}>
+        onScroll={(e) => vp.onScrollTop(e.currentTarget.scrollTop)}>
         <Show when={error()}>
           <div class="banner err">{error()}</div>
         </Show>
@@ -1949,10 +2117,10 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
                   onMouseDown={(e) => (e.stopPropagation(), click(e, n().rel, item().i))}
                   onDblClick={() => activate(n())}
                   onContextMenu={(e) => showContextMenu(e, tab().id, ROW_MENU)}
-                  title={n().error ?? (isMoved(n()) ? `${n().rel}\nMoved/renamed: identical to ${n().left ? "right" : "left"} ${n().moved!.replace(/\u0001\d+$/, "")}` : n().rel)}
+                  title={n().error ?? n().rel}
                 >
                   {sideCells(n(), "left", item().f.depth)}
-                  <div class="fstatus">{ignored().has(n().rel) ? "◌" : isMoved(n()) ? MOVED_GLYPH : STATUS_GLYPH[statusOf(n())]}</div>
+                  <div class="fstatus">{ignored().has(n().rel) ? "◌" : STATUS_GLYPH[statusOf(n())]}</div>
                   {sideCells(n(), "right", item().f.depth)}
                 </div>
               );
@@ -1961,26 +2129,48 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
         </div>
       </div>
       <Show when={logOpen()}>
-        <div class="log-pane">
+        <div class="log-pane" style={{ height: `${settings.folderLogHeight}px` }} role="region" aria-label="Status log">
+          <div class="log-resize" title="Drag to resize the log" onPointerDown={resizeLog} />
           <div class="log-head">
-            Log <span class="spacer" />
-            <button class="link-btn" onClick={() => setLogLines([])}>Clear</button>
-            <button class="link-btn" onClick={() => setLogOpen(false)}>✕</button>
+            Log <span class="muted small">{logLines().length ? `${logLines().length} message(s)` : ""}</span>
+            <span class="spacer" />
+            <button class="link-btn" title="Copy the log to the clipboard" disabled={!logLines().length} onClick={() => void copyLog()}>Copy</button>
+            <button class="link-btn" title="Clear the log" disabled={!logLines().length} onClick={() => setLogLines([])}>Clear</button>
+            <button class="link-btn" title="Hide the log (View › Log)" aria-label="Hide log" onClick={() => setLogOpen(false)}>✕</button>
           </div>
-          <div class="log-body" ref={(el) => createEffect(() => (logLines(), queueMicrotask(() => (el.scrollTop = el.scrollHeight))))}>
-            <For each={logLines()}>{(l) => <div><span class="muted">{new Date(l.t).toLocaleTimeString()}</span> {l.text}</div>}</For>
+          <div class="log-body" role="log" aria-live="polite" ref={(el) => createEffect(() => (logLines(), queueMicrotask(() => (el.scrollTop = el.scrollHeight))))}>
+            <For each={logLines()} fallback={<div class="muted">No activity yet.</div>}>
+              {(l) => <div class={`log-line ${l.level}`}><span class="log-time">{logTime(l.t)}</span> {l.text}</div>}
+            </For>
           </div>
         </div>
       </Show>
+      <div class="side-status" role="group" aria-label="Side status">
+        <For each={[0, 1] as const}>
+          {(i) => (
+            <div class={`side-status-cell ${i ? "right" : "left"}`} data-testid={`side-status-${i ? "right" : "left"}`}
+              classList={{ disabled: !!access() && !access()![i].editable }}>
+              <Show when={access()}>
+                {(a) => a()[i].editable ? (a()[i].reason || "Editing enabled") : `Editing disabled${a()[i].reason ? `: ${a()[i].reason}` : ""}`}
+              </Show>
+            </div>
+          )}
+        </For>
+      </div>
       <div class="statusbar">
+        <Show when={busy()}>
+          <button class="tb-btn status-stop" title="Stop the running comparison" onClick={stopComparison}>
+            <Icon name="stop" /> Stop
+          </button>
+        </Show>
         <Show when={result()} fallback={<span>{busy() ? "Comparing…" : ""}</span>}>
           {(r) => (
             <span>
               {busy() ? "Working… " : ""}
               {r().summary.files} files · <span class="st-same">{r().summary.same} same</span> ·{" "}
               {r().summary.similar ? <><span class="st-sim">{r().summary.similar} similar</span> · </> : null}
+              {r().summary.moved ? <><span class="st-sim">{r().summary.moved} moved</span> · </> : null}
               <span class="st-diff">{r().summary.diff} different</span> · <span class="st-orphan">{r().summary.leftOnly} left-only · {r().summary.rightOnly} right-only</span>
-              {r().summary.moved ? <> · <span class="st-moved">{r().summary.moved} moved</span></> : null}
               {r().summary.errors ? ` · ${r().summary.errors} errors` : ""}
             </span>
           )}
@@ -1998,12 +2188,12 @@ export default function FolderCompare(props: { tab: Tab; active: boolean }) {
             <div class="fside newer"><span class="fname">file.txt</span><span>Different; this side is newer (or no timestamp winner)</span></div>
             <div class="fside older"><span class="fname">file.txt</span><span>Different; this side is older</span></div>
             <div class="fside orphan"><span class="fname">file.txt</span><span>Orphan: exists on this side only</span></div>
-            <div class="fside orphan moved"><span class="fname">file.txt</span><span>Moved/renamed: orphan with an identical orphan on the other side</span></div>
+            <div class="fside orphan"><span class="fname">file.txt <span class="fdir">→ new/folder/file.txt</span></span><span>Moved or renamed: identical content exists at another path on the other side</span></div>
             <div class="fside similar"><span class="fname">file.txt</span><span>Similar: only unimportant differences</span></div>
             <div class="fside"><span class="fname">file.txt</span><span>Same</span></div>
             <div class="fside error"><span class="fname">file.txt</span><span>Error reading or comparing</span></div>
             <div class="fside ign"><span class="fname">file.txt</span><span>Ignored (treated as same)</span></div>
-            <p class="muted">Status column: = same · ≈ similar · ≠ different · ◧ left only · ◨ right only · {MOVED_GLYPH} moved/renamed · ! error · ◌ ignored</p>
+            <p class="muted">Status column: = same · ≈ similar · ≠ different · ◧ left only · ◨ right only · ! error · ◌ ignored</p>
             <h4 class="legend-head">Folders (each side shows what it contains)</h4>
             <For each={LEGEND_FOLDERS}>
               {([flags, cls]) => {
@@ -2074,8 +2264,8 @@ function SyncDialog(props: { left: string; right: string; mode?: string; options
   onMount(preview);
 
   async function start() {
-    const p = shown();
-    if (!p.length) return;
+    const p = shown().length ? await confirmArchiveWrites(shown()) : null;
+    if (!p) return;
     setBusy(true);
     try {
       props.onDone(await api.executeActions(p, useTrash(), backupSpec(settings.backupOnCopy)));

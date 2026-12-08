@@ -57,7 +57,7 @@ full local and remote workflow phases.
 
 *Local folder comparison in a VS Code tab. Use the desktop app for folder operations.*
 
-CompareCraft opens the right view for whatever you give it: two files, two folders, three files to merge, or a saved session.
+CompareCraft opens the right view for whatever you give it: two files, two folders, three files to merge, a saved session, or items dragged onto the window.
 
 <table>
 <tr>
@@ -68,19 +68,29 @@ Side-by-side diff with **Standard** (run-matching with closeness pairing and ske
 **Myers O(ND)** or **Unaligned** line alignment, an optional *never align differences* mode, and highlighting
 of changes within lines.
 Differences are classified as **important** (red) or **unimportant** (blue): leading, trailing or embedded
-whitespace, case, orphan lines, text **replacements** and sections you mark as **Ignored**. Gutter arrows
+whitespace, case, blank lines, text **replacements** and sections you mark as **Ignored**; *Orphan lines always
+important* and *Compare line endings* (CRLF vs LF) make those differences count. Gutter arrows
 copy a section (or the selected lines) to the other side in one click. **Align With** and **Isolate**
-fix up the alignment by hand. Edit inline, cut, copy and paste lines, compare a selection to the
-clipboard, undo, and save each side on its own or both together. Saves keep the original encoding, BOM
-and line endings, and write `.bak` backups.
+fix up the alignment by hand. Click a line and type to edit it in place at the click point; cut, copy and
+paste lines, compare a selection to the clipboard, undo, and save each side on its own or both together.
+**View › Word Wrap** wraps long lines to fit the pane while keeping aligned rows at the same height,
+**View › Visible Whitespace** shows spaces, tabs and each file's line endings, and **Syntax Highlighting** colours
+code. **File formats** (Tools › File Formats, 15 built in) define grammars whose items, such as comments, can be
+made unimportant, plus line weights, tab stops, load/save conversions and external tools. **Find & Replace** with
+regular expressions, **bookmarks**, Next/Previous **Edit**, **Replacement** and **Difference Files**, Hex and
+character **Alignment Details**, and a per-side encoding override.
+Saves keep the original encoding, BOM and line endings, and write `.bak` backups.
 
 </td>
 <td width="50%" valign="top">
 
 ### 🔀 Text Merge
 **3-way merge** (left, base, right → output). Non-conflicting changes merge automatically; for each conflict
-choose left, right, both or base. The output pane is editable, and conflict navigation takes you from one to
-the next.
+choose left, right, both or base, or turn on **Favor Left/Right Changes** (`-favorleft` / `-favorright`) to settle
+every conflict one way; **Ignore Same Changes** hides changes both sides made identically. The output pane is editable, and conflict navigation takes you from one to the next.
+Display filters (changes, conflicts, left or right changes, mergeable, unchanged, with context), **Hide Center
+Pane**, a detachable output pane, find & replace in the output, and **Take Left/Right File and Open Next** when
+merging a folder.
 
 </td>
 </tr>
@@ -97,6 +107,12 @@ The full **Actions** menu and context menu cover copy or move to the other side 
 permanently), rename with masks, attributes, touch, new folder, exclude, align with, compare contents,
 file reports and your own **Open With** applications. **Compare To** (F7) marks an item and switches to a
 question-mark pointer; click any other file or folder (on either side) to compare the two in a new tab.
+**Archives as folders:** zip/jar, tar (plain, gz, bz2, xz), 7z and RAR open like folders, as do single `.gz`,
+`.bz2` and `.xz` files; copying into or deleting from a zip rewrites it after you confirm. The masks for each
+archive type are editable in **Options › Archive Types**.
+**Remote files (SFTP):** any path can be an `sftp://user:password@host:port/path` URL, in the path boxes or on
+the command line (`comparecraft local.txt sftp://me@host/~/remote.txt`); remote files open in every viewer and
+save back to the server, and remote folders compare and sync with local ones.
 
 </td>
 <td width="50%" valign="top">
@@ -119,12 +135,16 @@ change, the same change or a conflict. **Merge** (Ctrl+M) copies the changed ver
 ### 🔢 Hex Compare
 Offsets, bytes and an ASCII column with difference navigation. **Alignment** (Complete, Fast or None) lines up
 matching data across inserted and deleted bytes, so an insertion shows as a gap instead of a run of differences.
+Edit bytes in place (overwrite, insert, delete, copy to the other side) with undo and save, find and replace in hex
+or text, read little/big-endian values at the cursor, and change the grouping and address layout.
 
 ### 📊 Table Compare
-CSV/TSV with delimiter auto-detection, an optional header row, **key columns** for matching rows (column 1 by
-default), two independently scrolling sides, and differences shown cell by cell. Numbers compare by value (`0.10` = `0.1`). **Rules** can make columns, case or whitespace
-changes, or numbers within a tolerance *unimportant* (blue); **Minor** treats those as same. All / Diffs /
-Same filters, a details pane for the selected row, and copy rows to the clipboard.
+CSV/TSV, fixed-width text, **Excel and OpenDocument** workbooks and HTML tables, with **sheet tabs** for
+multi-sheet files, an optional header row, **key columns** for matching rows (column 1 by default), columns
+aligned by position, name or by hand, and differences shown cell by cell. Numbers compare by value with your
+decimal and thousands separators (`1.234,50` = `1234.5`), dates by date. **Rules** can make columns, case or
+whitespace changes, or numbers within a tolerance *unimportant* (blue); **Minor** treats those as same. Edit
+cells, rows and columns with undo and save; find & replace, go to, next difference cell, hide same columns.
 
 </td>
 <td width="50%" valign="top">
@@ -157,9 +177,12 @@ in place of a folder), a plain **text editor** and a **patch viewer**.
 CompareCraft runs as a single instance: launching `comparecraft a b` again opens a new tab in the existing window. Light,
 dark and auto themes are included.
 
+The Home screen lists your sessions in a tree (saved, and auto-saved by age) beside an icon for each comparison type, and
+every comparison view has a toolbar of icon-and-label buttons.
+
 <table>
 <tr>
-<td width="50%"><img src="docs/manual/images/folder-compare.jpg" alt="Folder Compare with two folder trees side by side, colour-coded by status"><br><sub><b>Folder Compare.</b> Two trees side by side, colour-coded by status.</sub></td>
+<td width="50%"><img src="docs/manual/images/folder-compare.jpg" alt="Folder Compare with two folder trees side by side, folders coloured by what each side contains"><br><sub><b>Folder Compare.</b> Two trees side by side; folders are coloured by what each side contains.</sub></td>
 <td width="50%"><img src="docs/manual/images/text-merge.jpg" alt="Text Merge with left, base and right panes above an editable output pane"><br><sub><b>Text Merge.</b> Left, base and right above an editable output.</sub></td>
 </tr>
 <tr>
@@ -172,7 +195,7 @@ dark and auto themes are included.
 </tr>
 <tr>
 <td width="50%"><img src="docs/manual/images/report-dialog.jpg" alt="Folder Compare Report dialog with layout, report and output options"><br><sub><b>Reports.</b> HTML, plain-text or printed reports from the Session menu.</sub></td>
-<td width="50%"><img src="docs/manual/images/home.jpg" alt="Home view with new session cards, saved sessions and recent comparisons"><br><sub><b>Home.</b> Start a comparison or reopen a session.</sub></td>
+<td width="50%"><img src="docs/manual/images/home.jpg" alt="Home view with the Sessions tree, a selected session with Open and Edit, comparison icons and Quick compare"><br><sub><b>Home.</b> A sessions tree with saved and auto-saved comparisons, and an icon for each comparison type: click one, or drop files on it.</sub></td>
 </tr>
 </table>
 
@@ -197,9 +220,10 @@ dark and auto themes are included.
   [`.github/workflows/docs.yml`](.github/workflows/docs.yml) builds the site whenever the manual changes and publishes it to
   GitHub Pages from `main`.
 
-  **One-time publishing setup:** in the GitHub repository's **Settings > Pages > Build and deployment**, set
-  **Source** to **GitHub Actions**, then rerun the docs workflow. A repository administrator must enable Pages;
-  the workflow's built-in `GITHUB_TOKEN` cannot enable it automatically.
+  **One-time publishing setup (forks too):** in the GitHub repository's **Settings > Pages > Build and deployment**,
+  set **Source** to **GitHub Actions**, then rerun the docs workflow (or run
+  `gh api -X POST repos/OWNER/REPO/pages -f build_type=workflow`). The workflow's built-in `GITHUB_TOKEN` cannot
+  enable Pages by itself, so every push to `main` fails at the deploy step until this is done.
 
 ## Download
 
@@ -221,17 +245,17 @@ All platforms need **Rust** (stable, via [rustup](https://rustup.rs)) and **Node
 
 **Arch / Omarchy / Manjaro**
 ```sh
-sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl appmenu-gtk-module libappindicator-gtk3 librsvg fontconfig freetype2
+sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl appmenu-gtk-module libappindicator-gtk3 librsvg fontconfig freetype2 glib2
 ```
 
 **Debian / Ubuntu / Pop!_OS / Mint**
 ```sh
-sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libfontconfig1-dev libfreetype6-dev
+sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libfontconfig1-dev libfreetype6-dev libglib2.0-dev
 ```
 
 **Fedora**
 ```sh
-sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file libappindicator-gtk3-devel librsvg2-devel fontconfig-devel freetype-devel
+sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file libappindicator-gtk3-devel librsvg2-devel fontconfig-devel freetype-devel glib2-devel
 sudo dnf group install "c-development"
 ```
 
@@ -287,11 +311,31 @@ Installers go to `src-tauri/target/release/bundle/`. The bare binaries are `src-
 - **Desktop entry:** the Arch package installs [`packaging/linux/comparecraft.desktop`](packaging/linux/comparecraft.desktop);
   the `.deb`, `.rpm` and AppImage bundles generate their own.
 
+### Releasing
+
+`package.json` holds the only version number. `src-tauri/tauri.conf.json` uses `"version": "../package.json"`,
+so Tauri stamps that number into every installer name and into the app metadata. On a clean working tree:
+
+```sh
+npm version minor                    # or patch, major, or a literal 1.2.3
+git push --follow-tags               # the v1.2.3 tag starts the release build
+```
+
+npm's `version` hook runs `node scripts/version.mjs set`, which carries the number into `src-tauri/Cargo.toml`
+and `Cargo.lock` (what `ccomp --version` and the backend report), the Arch `PKGBUILD` and the VS Code extension
+manifests; `npm version` then commits and tags all of them together.
+
 ### Continuous integration
 
 [`.github/workflows/build.yml`](.github/workflows/build.yml) runs the type check and Rust tests on every push
-and pull request. Pushing a `v*` tag builds installers for Linux, Windows and macOS (Intel and Apple Silicon)
-and attaches them to a draft release.
+and pull request, including `npm run version:check`, which fails when those manifests disagree or when
+`tauri.conf.json` stops reading the version from `package.json`. Pull requests also compile the app on Linux and
+Windows; macOS runners are slow and scarce, so macOS builds run only for releases. The VS Code extension workflow
+([`vscode-extension.yml`](.github/workflows/vscode-extension.yml)) runs only when a release is created or when
+started by hand. Pushing a `v*` tag builds installers for Linux,
+Windows and macOS (Intel and Apple Silicon) and attaches them to a draft release; the build also refuses a tag
+that is not `v` plus the version in the tagged `package.json`, so installer version numbers always match the
+release.
 
 ### Versions
 
@@ -316,7 +360,7 @@ comparecraft mine.txt theirs.txt base.txt out.txt   # 3-way merge
 comparecraft -fv="Hex Compare" a.bin b.bin
 comparecraft -qc a.txt b.txt; echo $?    # quick compare, no GUI
 comparecraft -qc=binary|crc|size a b
-comparecraft -automerge [-force] [-iu] [-reviewconflicts] mine theirs base -mergeoutput=out
+comparecraft -automerge [-force] [-iu] [-reviewconflicts] [-favorleft|-favorright] mine theirs base -mergeoutput=out
 comparecraft -filters="*.rs;-target/" -expandall dirA dirB
 comparecraft "My saved session"
 comparecraft @nightly.txt dirA dirB -silent   # run a script without the GUI
@@ -567,7 +611,8 @@ means ⌘. Shortcuts can be changed in **Tools › Options › Toolbars, Shortcu
 | Alt+← / Alt+→ (Folder Compare) | Back / forward through base-folder history |
 | Ctrl+← / Ctrl+→ (Folder Compare) | Act on the left / right side of the selected rows |
 | ↑ ↓ PgUp PgDn Home End, ← → (Folder Compare) | Move selection (add Shift to extend it), collapse / expand folder |
-| Ctrl+A, Shift+Ctrl+A (Folder Compare) | Select all, select all files |
+| Ctrl+A (Text, Folder and Table Compare) | Select all on the focused side: every line in Text Compare, every visible item or row in Folder and Table Compare |
+| Shift+Ctrl+A (Folder Compare) | Select all files on the focused side |
 | Ctrl+Alt+L (Folder Compare) | Legend |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 (Folder Compare) | Show all / differences / same |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 (Picture Compare) | Tolerance / mismatch range / blend mode |
@@ -627,10 +672,9 @@ covered by `scripts/parity.sh`.
 
 Not implemented yet:
 
-- folder merge and three-way folder compare
-- source-control integration
-- media, registry and version-information compare; picture metadata compare
-- archives as folders; FTP/SFTP and cloud locations
+- picture metadata compare; over-under layouts for Text and Table Compare
+- media (MP3/FLAC/MP4 tags), version-information and registry compare; clipboard compare
+- source-control integration; WebDAV, S3 and other cloud locations; admin policies
 
 Bug reports and pull requests are welcome in [GitHub issues](https://github.com/Antebios/comparecraft/issues).
 

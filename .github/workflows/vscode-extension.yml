@@ -1,29 +1,11 @@
 name: vscode-extension
 
-# Tests and packages the VS Code extension on CI and release runs.
+# Tests and packages the VS Code extension for releases only (and manual runs); pull requests
+# and pushes to main skip it, since a full matrix on every change costs too much CI time.
 # Only release creation publishes, after all platform checks pass. Pre-release tags
 # (vN.N.N-pre) are tested and packaged but not published: the Marketplace doesn't accept
 # pre-release version numbers.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "extensions/vscode/**"
-      - "src/**"
-      - "src-tauri/**"
-      - "package.json"
-      - "package-lock.json"
-      - "vite*.config.*"
-      - ".github/workflows/vscode-extension.yml"
-  pull_request:
-    paths:
-      - "extensions/vscode/**"
-      - "src/**"
-      - "src-tauri/**"
-      - "package.json"
-      - "package-lock.json"
-      - "vite*.config.*"
-      - ".github/workflows/vscode-extension.yml"
   workflow_dispatch:
   release:
     types: [created]
@@ -82,7 +64,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb libfontconfig1-dev libfreetype6-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xvfb libfontconfig1-dev libfreetype6-dev libssl-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with: { workspaces: "src-tauri -> target" }
@@ -123,7 +105,8 @@ jobs:
   publish:
     name: Publish to VS Code Marketplace
     needs: extension
-    if: github.event_name == 'release' && github.event.action == 'created' && needs.extension.outputs.prerelease != 'true'
+    # Only the original repository owns the Marketplace publisher; forks just build and test the VSIX.
+    if: github.event_name == 'release' && github.event.action == 'created' && needs.extension.outputs.prerelease != 'true' && github.repository == 'antebios/comparecraft'
     runs-on: ubuntu-22.04
     environment: vscode-marketplace
     concurrency:

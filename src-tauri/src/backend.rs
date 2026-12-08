@@ -26,13 +26,15 @@ pub const MAX_LINES_PER_SIDE: usize = 2_000_000;
 pub const MAX_TABLE_FILE_BYTES: u64 = 64 << 20;
 /// Picture files are decoded whole and returned as PNG data URLs; larger files get `LIMIT`.
 pub const MAX_PICTURE_FILE_BYTES: u64 = 64 << 20;
-pub const METHODS: [&str; 11] = [
+pub const METHODS: [&str; 13] = [
     "path.info",
     "text.load",
+    "text.loadAs",
     "text.diff",
     "text.merge",
     "hex.align",
     "table.compare",
+    "table.compareData",
     "pix.compare",
     "pix.image",
     "folder.compare",
@@ -203,6 +205,22 @@ struct HexParams {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LoadAsParams {
+    path: String,
+    encoding: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableDataParams {
+    left: Vec<Vec<String>>,
+    right: Vec<Vec<String>>,
+    #[serde(default)]
+    options: table::TableOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TableParams {
     left: String,
     right: String,
@@ -325,8 +343,9 @@ const OPTION_FIELDS: &[&str] = &[
     "followSymlinks",
     "dotNamesFirst",
     "align",
-    "respectGitignore",
+    "useGitignore",
     "detectMoves",
+    "expandArchives",
 ];
 
 fn folder_options(value: Option<Value>) -> Result<folder::FolderOptions, RpcError> {
@@ -457,6 +476,16 @@ pub fn call(method: &str, value: Value) -> Result<Value, RpcError> {
             absolute(&p.path)?;
             let file = fileio::load_text(&p.path).map_err(|e| io_error(&p.path, &e))?;
             to_value(file)
+        }
+        "text.loadAs" => {
+            let p: LoadAsParams = params(value)?;
+            absolute(&p.path)?;
+            let file = fileio::load_text_as(&p.path, &p.encoding).map_err(|e| io_error(&p.path, &e))?;
+            to_value(file)
+        }
+        "table.compareData" => {
+            let p: TableDataParams = params(value)?;
+            to_value(table::compare_rows(p.left, p.right, &p.options))
         }
         "hex.align" => {
             let p: HexParams = params(value)?;
@@ -958,8 +987,8 @@ mod tests {
         assert_eq!(
             json!(METHODS),
             json!([
-                "path.info", "text.load", "text.diff", "text.merge", "hex.align", "table.compare", "pix.compare",
-                "pix.image", "folder.compare", "folder.compareItems", "file.quickCompare"
+                "path.info", "text.load", "text.loadAs", "text.diff", "text.merge", "hex.align", "table.compare",
+                "table.compareData", "pix.compare", "pix.image", "folder.compare", "folder.compareItems", "file.quickCompare"
             ])
         );
         assert_eq!(inits[1]["error"]["code"], json!(code::INVALID_REQUEST));

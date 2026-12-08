@@ -6,7 +6,7 @@ Text Merge combines two changed versions of a text file into one, using the comm
 
 ## Start a merge
 
-- On the Home view, click the **Text Merge** card or choose **Session > New Text Merge**. Then fill in the path bars: **Left**, **Center (base)** and **Right** for the three input files, and **Output** for the file to write.
+- On the Home view, click the **Text Merge** icon or choose **Session > New Text Merge**. Then fill in the path bars: **Left**, **Center (base)** and **Right** for the three input files, and **Output** for the file to write.
 - In a [Text Compare](text-compare.md), choose **Session > Merge Files** to open the two files as the left and right sides of a merge. Then add the base file in the **Center (base)** path bar.
 - From a terminal, give three or four files: `comparecraft left.txt right.txt base.txt output.txt`. See [Command Line](command-line.md).
 
@@ -51,6 +51,8 @@ the right version
 
 When there are no more conflicts or changes, the status bar says so.
 
+**View > Ignore Same Changes** shows a change made the same way on both sides as unchanged: it loses its highlight and **Next/Previous Difference Section** skip it. The change is still merged into the output. The status bar says how many such changes are hidden. The setting is remembered per tab.
+
 ## Resolve a conflict
 
 Select the section, then choose what to put in the output:
@@ -65,25 +67,49 @@ Select the section, then choose what to put in the output:
 
 These commands also work on sections that were merged automatically, if you want to change the result. If no section is selected, the status bar says "Select a change or conflict first."
 
-To write your own text for a section, select it and click **✎ Edit** (`F2`, **Edit > Edit Output Section…**). Change the text in the **Edit merged section** dialog and click **Apply**.
+To write your own text for a section, select it and click **Edit** (`F2`, **Edit > Edit Output Section…**). Change the text in the **Edit merged section** dialog and click **Apply**.
 
-To undo a choice and mark the section as a conflict again, click **✕ Unresolve** (**Edit > Mark Unresolved**).
+To undo a choice and mark the section as a conflict again, click **Unresolve** (**Edit > Mark Unresolved**).
+
+**Edit > Favor Left Changes** and **Edit > Favor Right Changes** resolve every conflict you haven't resolved yourself with that side's lines. Choose the command again to turn it off; your own choices are kept either way. The `-favorleft` and `-favorright` [command-line switches](command-line.md) open the merge with one of them turned on.
 
 **Edit > Undo** (`Ctrl+Z`) and **Edit > Redo** (`Ctrl+Y` or `Shift+Ctrl+Z`) undo and redo your choices.
 
 Right-click a section for a context menu with the take commands, **Edit Output Section…**, **Mark Unresolved**, the conflict navigation commands and **Save Output**.
 
+## Show only some sections
+
+The **View** menu (and the filter list on the toolbar) chooses which sections the input panes show:
+
+- **Show All** (default), **Show Changes** (every changed section), **Show Conflicts**, **Show Left Changes** and **Show Right Changes** (changes made on that side, including ones made the same way on both), **Show Mergeable** (changes that merge without a conflict) and **Show Unchanged**.
+- **Show Context** adds the unchanged lines next to each shown section (as many as **Context lines** on the [Text Editing page of the Options](options.md#text-editing)).
+
+Next and previous change and conflict skip sections the filter hides. The output pane always shows the whole result. The filter is remembered per tab.
+
+## Hide the center pane or detach the output
+
+- **View > Hide Center Pane** leaves out the base file, giving the left and right files more room.
+- **View > Detached Output Pane** moves the output into a floating panel above the window. Drag its lower-right corner to resize it; click **⤓** (or choose the command again) to dock it.
+
+## Find and replace in the output
+
+**Search > Find in Output…** (`Ctrl+F`) searches the output pane; **Search > Replace in Output…** (`Ctrl+H`) adds a replace row. **Replace** changes the section of the found line, **Replace All** every section. A replaced section becomes an edited section, as with **Edit Output Section…**, and can be undone.
+
+## Take a whole file (from a folder merge)
+
+When the merge was opened from a [Folder Merge](folder-merge.md), **Edit > Take Left File and Open Next Difference** and **Take Right File and Open Next Difference** take every change from one side, save the output and open the next conflicting file. **Search > Next Difference Files** (`Shift+Ctrl+N`) and **Previous Difference Files** (`Shift+Ctrl+P`) move between the conflicting files without taking anything.
+
 ## Ignore whitespace
 
-By default, every character counts when CompareCraft looks for changes. Click **≈ Ignore whitespace** to ignore differences in leading, trailing and embedded whitespace. This can turn conflicts that differ only in spacing into ordinary changes.
+By default, every character counts when CompareCraft looks for changes. Click **Ignore whitespace** to ignore differences in leading, trailing and embedded whitespace. This can turn conflicts that differ only in spacing into ordinary changes.
 
 ## Wrap long lines
 
-Long lines wrap at word boundaries in the three input panes and the output pane. A row of the input panes takes as many rows as its longest side. Click **↵ Wrap**, choose **View > Word Wrap** or press `Alt+Z` to turn wrapping on or off for this tab. The default is the **Word wrap long lines** setting on the [Text Editing page of the Options](options.md#text-editing).
+Long lines wrap at word boundaries in the three input panes and the output pane. A row of the input panes takes as many rows as its longest side. Click **Wrap**, choose **View > Word Wrap** or press `Alt+Z` to turn wrapping on or off for this tab. The default is the **Word wrap long lines** setting on the [Text Editing page of the Options](options.md#text-editing).
 
 ## Save the output
 
-Click **💾 Save Output** or press `Ctrl+S` (**File > Save Output**).
+Click **Save Output** or press `Ctrl+S` (**File > Save Output**).
 
 - If no output file is set yet, a save dialog asks for one.
 - If conflicts are still unresolved, CompareCraft warns: "N conflict(s) are unresolved and will be written with conflict markers. Save anyway?"
@@ -92,7 +118,7 @@ The output is written with the encoding and line endings of the base file (or of
 
 ## Reload and save the session
 
-- **⟳ Refresh** (`F5`, **Session > Reload**) reads the input files again.
+- **Refresh** (`F5`, **Session > Reload**) reads the input files again.
 - **Session > Save Session** (`Shift+Ctrl+S`) saves the merge so that you can reopen it later. See [Sessions](sessions.md).
 - **Session > Text Merge Info** (`Ctrl+I`) counts the changes and conflicts.
 - **Session > Merge Parent Folders** opens a [Folder Merge](folder-merge.md) of the folders that contain the left, right, base and output files.

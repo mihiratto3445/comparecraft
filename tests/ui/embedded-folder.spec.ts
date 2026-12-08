@@ -5,7 +5,7 @@ const harness = (page: Page) => page.evaluate(() => (window as unknown as { harn
 test.setTimeout(60_000);
 
 /** Mock only the platform transport: this exercises the actual bundled shared folder frontend. */
-async function openFolder(page: Page, config: { failOpen?: boolean; failSave?: boolean; earlyReceipt?: boolean; locked?: boolean; editorFont?: string; folders?: boolean; unsupported?: string[] } = {}) {
+async function openFolder(page: Page, config: { failOpen?: boolean; failSave?: boolean; earlyReceipt?: boolean; locked?: boolean; editorFont?: string; moved?: boolean; folders?: boolean; unsupported?: string[] } = {}) {
   await page.addInitScript((config) => {
     const w = window as unknown as {
       acquireVsCodeApi: () => unknown;
@@ -51,14 +51,24 @@ async function openFolder(page: Page, config: { failOpen?: boolean; failSave?: b
           const folder = (name: string, status: string, child: unknown) => ({
             name, rel: name, dir: true, status, left: { name, size: 0, modified: 1000 }, right: { name, size: 0, modified: 1000 }, children: [child],
           });
-          if (cmd === "compare_folders") result = {
+          if (cmd === "compare_folders" && config.moved) result = {
+            root: {
+              name: "", rel: "", dir: true, status: "diff",
+              children: [
+                { name: "old.txt", rel: "old.txt", dir: false, status: "left", left: { name: "old.txt", size: 5, modified: 1000 }, moved: "new.txt" },
+                { name: "new.txt", rel: "new.txt", dir: false, status: "right", right: { name: "new.txt", size: 5, modified: 1000 }, moved: "old.txt" },
+              ],
+            },
+            summary: { files: 2, same: 0, similar: 0, diff: 0, leftOnly: 0, rightOnly: 0, moved: 1, errors: 0 },
+          };
+          if (cmd === "compare_folders" && !config.moved) result = {
             root: {
               name: "", rel: "", dir: true, status: "diff",
               children: config.folders
                 ? [folder("older", "diff", file("older/pair.txt", "diff")), folder("same", "same", file("same/s.txt", "same", 1000))]
                 : [file("pair.txt", "diff")],
             },
-            summary: { files: 1, same: 0, similar: 0, diff: 1, leftOnly: 0, rightOnly: 0, errors: 0 },
+            summary: { files: 1, same: 0, similar: 0, diff: 1, leftOnly: 0, rightOnly: 0, moved: 0, errors: 0 },
           };
         }
         if (m.method === "folderSupport") result = { unsupported: config.unsupported ?? [] };
@@ -131,7 +141,7 @@ test("embedded drops take VS Code URIs, refuse files on a folder view and explai
 test("embedded folder hides deferred commands, nested external apps, shortcuts and snapshot settings", async ({ page }) => {
   await openFolder(page);
   await expect(page.getByText("Folder comparison reads saved files on disk.")).toBeVisible();
-  await expect(page.getByRole("button", { name: /Copy|Delete|Synchronize/ })).toHaveCount(0);
+  await expect(page.locator(".toolbar").getByRole("button", { name: /Copy|Delete|Synchronize/ })).toHaveCount(0);
   await page.locator(".frow").click({ button: "right" });
   await expect(page.locator(".ctx-menu").getByText(/Copy to|Move to|Delete|Rename|Attributes|Touch|New Folder|Report|Synchronize/)).toHaveCount(0);
   await page.locator(".ctx-menu").getByText("Open With", { exact: true }).hover();
@@ -146,6 +156,16 @@ test("embedded folder hides deferred commands, nested external apps, shortcuts a
   await expect(page.getByText(/Merge Base Folders|Sync Base Folders|Folder Compare Report/)).toHaveCount(0);
   await page.getByText("Session Settings…", { exact: true }).click();
   await expect(page.getByText(/snapshot file/)).toHaveCount(0);
+});
+
+test("moved orphans show their counterpart path and count once in the status bar", async ({ page }) => {
+  await openFolder(page, { moved: true });
+  await expect(page.locator(".fdir", { hasText: "→ new.txt" })).toBeVisible();
+  await expect(page.locator(".fdir", { hasText: "← old.txt" })).toBeVisible();
+  await expect(page.locator(".statusbar")).toContainText("1 moved");
+  await page.getByRole("button", { name: "More display filters" }).click();
+  await page.getByRole("menuitemcheckbox", { name: /Show Moved and Renamed/ }).click();
+  await expect(page.locator(".frow")).toHaveCount(2);
 });
 
 test("folder reload state preserves identity/options/lock and desktop launch is explicit", async ({ page }) => {
@@ -209,7 +229,7 @@ test("child open and named-session persistence errors are surfaced without succe
   await openFolder(page, { failOpen: true, failSave: true });
   await page.locator(".frow").dblclick();
   await expect(page.getByRole("alert")).toContainText("Child panel unavailable");
-  await page.getByRole("button", { name: "★ Save Session", exact: true }).click();
+  await page.getByRole("button", { name: "Save Session", exact: true }).click();
   await expect.poll(async () => (await harness(page)).calls.filter((c) => c.method === "message").length).toBeGreaterThan(1);
   expect((await harness(page)).calls.filter((c) => c.method === "message").map((c) => c.params?.message)).toContain("Storage unavailable");
   await expect(page.locator(".statusbar")).not.toContainText("Saved session");
@@ -242,12 +262,11 @@ test("chords the panel handles never reach VS Code's keybindings; other chords s
 });
 
 test("options an older desktop backend rejects are shown disabled in Session Settings", async ({ page }) => {
-  await openFolder(page, { unsupported: ["respectGitignore", "detectMoves"] });
+  await openFolder(page, { unsupported: ["useGitignore", "detectMoves"] });
+  // Both options sit under "Reducing noise" on the Name Filters page.
   await page.getByTitle("Edit file filters (Session Settings › Name Filters)").click();
-  await page.locator(".settings-tab", { hasText: "Other Filters" }).click();
-  const gitignore = page.getByRole("checkbox", { name: "Respect .gitignore files" });
+  const gitignore = page.getByRole("checkbox", { name: "Skip items excluded by .gitignore" });
   await expect(gitignore).toBeDisabled();
   await expect(gitignore).not.toBeChecked();
-  await page.locator(".settings-tab", { hasText: "Comparison" }).click();
   await expect(page.getByRole("checkbox", { name: "Detect moved and renamed files" })).toBeDisabled();
 });

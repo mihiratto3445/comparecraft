@@ -6,15 +6,22 @@ Folder Compare shows two folder trees side by side and marks which files and fol
 
 ## Start a folder comparison
 
-- On the Home view, click the **Folder Compare** card, or choose **Session > New Folder Compare**. Then type a folder path in each path bar and press `Enter`, click **…** to browse, or drag folders onto either side (see [Drag and drop](getting-started.md#drag-and-drop)).
+- On the Home view, click the **Folder Compare** icon, or choose **Session > New Folder Compare**. Then type a folder path in each path bar and press `Enter`, click **…** to browse, or drag folders onto either side (see [Drag and drop](getting-started.md#drag-and-drop)).
 - On the Home view, enter two folders under **Quick compare** and click **Compare**.
 - From a terminal, run `comparecraft folderA folderB`.
+- Either side can also be a zip archive or a folder inside one. See [Archives](#archives).
 
 Until both folders are set, the view shows "Choose a left and right folder to compare."
 
 Once both paths are set, a progress strip appears below the path bars. **Scanning folders...** indicates that CompareCraft is discovering the files included by the current filters. Once discovery finishes, the strip shows **Comparing files** and a completed/total file counter, such as **428 / 2,310 files**, with a progress bar.
 
-The counter includes one-sided files; folders themselves are not counted. It measures files processed, not bytes or estimated time remaining, so a large file can take longer than several small files. The strip disappears when the comparison completes or fails. The usual status summary or an error message then shows the outcome.
+The counter includes one-sided files; folders themselves are not counted. It measures files processed, not bytes or estimated time remaining, so a large file can take longer than several small files. The strip disappears when the comparison completes, fails or is stopped. The usual status summary or an error message then shows the outcome.
+
+### Stop a comparison
+
+While a comparison is running, click **Stop** on the toolbar or in the status bar (or choose **Actions > Stop**). CompareCraft stops scanning and comparing between files (a single large file already being compared is finished first) and the log records "Comparison stopped". If the stopped run was a refresh of the same folders, the previous result stays on screen; otherwise the trees are left empty. Click **Refresh** to start again.
+
+In the VS Code extension, Stop makes the view stop waiting at once, but the backend finishes the comparison in the background and its result is discarded.
 
 ![Folder scanning progress strip showing Scanning folders and seven files found](images/folder-progress-scanning.png)
 
@@ -44,8 +51,8 @@ Embedded comparisons show an indeterminate progress indicator. The desktop
 progress strip also provides the scanning and completed/total file counts
 described above. Folder colors, [moved and renamed files](#moved-and-renamed-files)
 and [.gitignore files](filters.md#gitignore-files) work as in the desktop app.
-With a desktop app from 0.5.0 or earlier installed, the extension's
-**Respect .gitignore files** and **Detect moved and renamed files** options are
+With a desktop app from 0.1.2 or earlier installed, the extension's
+**Skip items excluded by .gitignore** and **Detect moved and renamed files** options are
 disabled until you update CompareCraft.
 
 ![Folder comparison in VS Code showing folders colored by their contents on each side, a moved file and a notice that comparisons read saved files on disk](images/vscode-folder-compare.png)
@@ -59,11 +66,12 @@ disabled until you update CompareCraft.
 
 From top to bottom, the Folder Compare window has:
 
-- The **toolbar**, with expand and collapse buttons, display filters, comparison presets, copy and delete buttons, Sync, Rules, Swap, Refresh and Save Session.
-- The **filter bar**, with the **Filters:** box and the **⛃ Filters** and **👁 Peek** buttons. See [Filters](filters.md).
+- The **toolbar**: **All**, **Diffs ▾**, **Same**, **Structure ▾**, **Minor** and **Rules**, comparison presets, copy and delete buttons, Sync, Expand, Collapse, Swap, Refresh, **Stop** and Save Session. At its right end are the **Filters:** box and the **Filters**, **Peek** and **.gitignore** buttons (see [Filters](filters.md)); in a narrow window they wrap onto a second line.
 - The **path bars** for the left and right base folders.
 - The **two trees**. Each side has the columns **Name**, **Size** and **Modified**. A narrow status column between the sides shows a symbol for each row.
-- The **status bar**, with the number of files and how many are same, similar, different, left-only and right-only (plus moved pairs and errors, if any). When items are selected, it also shows how many are selected on each side.
+- The **log**, which lists what happened with a date and time: "Load comparison: *left* <-> *right*" when a comparison starts, how long it took with its counts, failures (in red), stops, folder-structure changes, and file operations. It is shown by default; hide or show it with **View > Log** or its **✕** button, drag its top edge to resize it, and use **Copy** or **Clear** in its header.
+- The **side status**, one cell under each side, saying whether that side can be changed: **Editing enabled**, or **Editing disabled** with the reason (no folder loaded, folder not found, folder is read-only, snapshot, read-only archive, or the read-only comparison view of the VS Code extension). A side inside a zip archive is editable, and says that changes rewrite the archive.
+- The **status bar**, with the number of files and how many are same, similar, different, left-only and right-only (plus moved pairs and errors, if any), and a **Stop** button while a comparison runs. When items are selected, it also shows how many are selected on each side.
 
 To hide the Size or Modified column, use **View > Columns**.
 
@@ -94,6 +102,8 @@ Each row is colored by its comparison result. To see the meaning of the colors a
 | Error color | ! | Error reading or comparing |
 | Ignored style | ◌ | Ignored (treated as same) |
 
+Orphans detected as moved or renamed keep their purple coloring and add the path of their counterpart after the name: `→ other/path` on the left side and `← other/path` on the right. See [Reduce comparison noise](#reduce-comparison-noise).
+
 These are the default colors of the light theme. You can change them on the [Colors, Fonts page of the Options](options.md#colors-fonts).
 
 Folders are colored to reflect their content, separately on each side, by what that side contains. The folder name has the main color and the folder icon shows it too; when a folder also contains a second kind of item, the lower-right corner of its icon has that item's color. Hover over a folder to see what it contains, worded as in the legend:
@@ -117,7 +127,7 @@ To show folders in plain text with a plain icon instead, turn off **Color folder
 
 - Double-click a folder, or select it and press `Enter`, to expand or collapse it.
 - Press `Right` to expand the selected folder. Press `Left` to collapse it, or to go to its parent folder.
-- Click **⊞ Expand** or **⊟ Collapse** on the toolbar (or **View > Expand All** and **View > Collapse All**) to expand or collapse the whole tree.
+- Click **Expand** or **Collapse** on the toolbar (or **View > Expand All** and **View > Collapse All**) to expand or collapse the whole tree.
 - Right-click selected folders and choose **Open Subfolders** or **Close Subfolders** to expand or collapse everything below them.
 
 To expand folders automatically when a session is loaded, turn on **Expand subfolders when loading session** in [Session Settings](#session-settings). Turn on **Only expand subfolders with differences** as well to expand only the folders that contain differences.
@@ -130,49 +140,56 @@ To expand folders automatically when a session is loaded, turn on **Expand subfo
 - Click an empty area to clear the selection.
 - Use the arrow keys, `PgUp`, `PgDn`, `Home` and `End` to move the selection. Add `Shift` to extend it.
 - `Ctrl+Left` and `Ctrl+Right` select the left or right side of the selected rows.
-- **Edit > Select All** (`Ctrl+A`) and **Edit > Select All Files** (`Shift+Ctrl+A`) select everything, or only the files.
+- **Edit > Select All** (`Ctrl+A`) selects every visible item on the focused side; **Edit > Select All Files** (`Shift+Ctrl+A`) selects every visible file on that side.
 - **Edit > Select Newer**, **Edit > Select Orphans** (each with **Left**, **Right** and **Both**) and **Edit > Invert Selection** help you select by status.
 
-Most commands act on the selection, on the side or sides where it is.
+Most commands act on the selection on whichever side or sides it spans. A `Ctrl`+click selection can span both sides, but **Select All** and **Select All Files** always use the most recently focused side.
 
 ## Display filters
 
-Display filters choose which rows are shown, without changing the comparison. The toolbar has five buttons:
+Display filters choose which rows are shown, without changing the comparison. On the toolbar:
 
 | Button | Shows |
 | --- | --- |
 | All | Every item |
-| Diffs | Differences and orphans |
+| Diffs | Differences and orphans. Its **▾** arrow lists the other filters below; **Diffs** stays highlighted while one of them is active. |
 | Same | Items that are the same |
-| Orphans | Items that exist on one side only |
-| No Orphans | Items that exist on both sides |
+| Minor | Toggles **Ignore Unimportant Differences** (see below) |
 
-The **View > Show** submenu has more combinations: **Show All**, **Show Differences**, **Show Same**, **Show No Orphans**, **Show Differences but No Orphans**, **Show Orphans**, **Show Left Newer**, **Show Right Newer**, **Show Left Newer and Left Orphans**, **Show Right Newer and Right Orphans**, **Show Left Orphans** and **Show Right Orphans**. Press `Ctrl+1`, `Ctrl+2` or `Ctrl+3` for Show All, Show Differences or Show Same.
+The **Diffs ▾** menu and the **View > Show** submenu have more combinations: **Show All**, **Show Differences**, **Show Same**, **Show No Orphans**, **Show Differences but No Orphans**, **Show Orphans**, **Show Left Newer**, **Show Right Newer**, **Show Left Newer and Left Orphans**, **Show Right Newer and Right Orphans**, **Show Left Orphans**, **Show Right Orphans** and **Show Moved and Renamed**. Press `Ctrl+1`, `Ctrl+2` or `Ctrl+3` for Show All, Show Differences or Show Same.
 
-You can also build your own combination by turning these items on or off in the **View** menu: **Same**, **Left Orphans**, **Right Orphans**, **Left Newer**, **Right Newer** and **Differences (no newer side)**. When a filter other than All is active, its name (or "Custom display filter") appears at the right of the filter bar.
+You can also build your own combination by turning these items on or off in the **View** menu: **Same**, **Left Orphans**, **Right Orphans**, **Left Newer**, **Right Newer** and **Differences (no newer side)**. When a filter other than All is active, its name (or "Custom display filter") appears at the right end of the toolbar.
 
-**View > Ignore Unimportant Differences** (on by default) treats items with only unimportant differences as same, both for the display filters and for Next Difference.
+**Minor** on the toolbar, or **View > Ignore Unimportant Differences** (on by default), treats items with only unimportant differences as same, both for the display filters and for Next Difference.
 
 ### Moved and renamed files
 
 When **Detect moved and renamed files** is on (see [Comparison](#comparison)), a left-only file and a right-only file with identical contents are paired as a move or rename. Both rows keep their orphan position but show **⇌** in the status column, and hovering over either row shows the path of its counterpart. The status bar counts each pair once as **moved**, not as left-only and right-only. Synchronizing still copies or deletes these files like any other orphan.
 
-Click **⇌ Moved** on the toolbar, or toggle **View > Moved and Renamed Files**, to hide or show these rows. For example, with **Diffs** selected and **⇌ Moved** off, a refactor that only moved files shows no differences.
+Choose **Show Moved and Renamed** from the **Diffs ▾** menu to see only these rows, or toggle **View > Moved and Renamed Files** to hide or show them. For example, with **Diffs** selected and **Moved and Renamed Files** off, a refactor that only moved files shows no differences.
 
 ## Folder handling modes
 
-The **View** menu has four modes for how folders are shown and compared:
+The **Structure ▾** toolbar menu and the **View** menu have four modes for how folders are shown and compared. Clicking **Structure** itself returns to the default mode; it is highlighted while that mode is active:
 
 - **Always Show Folders**: every folder is shown, even when none of its items pass the display filter.
 - **Compare Files and Folder Structure** (default): folders are shown when they contain matching items, or when they match the display filter themselves (for example orphan folders).
 - **Only Compare Files**: folders are shown only when they contain matching files.
-- **Ignore Folder Structure**: all files of both trees are compared as if they were in one folder, paired by file name. The filter bar shows "Ignoring folder structure".
+- **Ignore Folder Structure**: all files of both trees are compared as if they were in one folder, paired by file name. The toolbar shows "Ignoring folder structure".
 
 ## Comparison criteria
 
-By default, files are compared by size and timestamp, with a timestamp tolerance of 2 seconds. To change how files are compared, click **⚖ Rules** on the toolbar, or choose **Session > Session Settings…** and open the **Comparison** tab. See [Session Settings](#session-settings).
+By default, files are compared by size and timestamp, with a timestamp tolerance of 2 seconds. To change how files are compared, click **Rules** on the toolbar, or choose **Session > Session Settings…** and open the **Comparison** tab. See [Session Settings](#session-settings).
 
 To check the contents of some files without changing the criteria, select them and choose **Actions > Compare Contents…**. See [Compare contents](#compare-contents).
+
+## Reduce comparison noise
+
+Two options in **Session Settings** keep refactors and build output from drowning the real differences.
+
+**Detect moved and renamed files** (on by default, **Name Filters** tab) marks one-sided files whose identical content sits at another path as moved instead of counting them as a deletion plus an addition. A moved item keeps its orphan row but shows the path of its counterpart (`old/name.rs → new/name.rs`) and is counted once in the status bar as *moved*. Detection needs both sides on disk with file contents, so it is skipped for snapshot sides and for **Ignore Folder Structure**; files with ambiguous matches (several identical copies on a side) are left as plain orphans. Turn the option off to see every file strictly by path.
+
+**Skip items excluded by .gitignore** (off by default) reads the `.gitignore` files of both trees while listing them. Patterns in nested `.gitignore` files override those of their parents, `!` re-includes an item, `dir/` matches folders only, and a pattern with `/` is anchored to the folder that declared it. The `.git` folder is always skipped. The toolbar **.gitignore** button next to **Peek** toggles the option and reloads the comparison, which is the quick way to compare two project trees without `node_modules` and build output.
 
 ## Comparison presets
 
@@ -231,7 +248,7 @@ What happens when there are no more differences is set on the [Next Difference p
 - Select a folder and choose **Set as Base Folder** to make it the new base folder (with a folder selected on each side: **Set as Base Folders**). **Set as Base on Other Side** uses the selected folder as the base of the other side.
 - **Session > Up One Level** moves to the parent folder on **Both Sides**, the **Left Side** or the **Right Side**.
 - **Session > Back** (`Alt+Left`) and **Session > Forward** (`Alt+Right`) move through the base folders you used before.
-- **⇄ Swap** (**Session > Swap Sides**) exchanges the two sides.
+- **Swap** (**Session > Swap Sides**) exchanges the two sides.
 
 ## Open file comparisons
 
@@ -271,7 +288,7 @@ To undo the pairing, select the aligned row and choose **Unalign**. All pairings
 
 ## Copy and move files
 
-- To copy the selected items to the other side, click **⇐ Copy** or **Copy ⇒** on the toolbar, press `Ctrl+L` (copy to left) or `Ctrl+R` (copy to right), or choose **Copy to Side…** (shown as **Copy to Right…** or **Copy to Left…** when the direction is clear).
+- To copy the selected items to the other side, click **Copy Left** or **Copy Right** on the toolbar, press `Ctrl+L` (copy to left) or `Ctrl+R` (copy to right), or choose **Copy to Side…** (shown as **Copy to Right…** or **Copy to Left…** when the direction is clear).
 - To move items to the other side, choose **Move to Side…**.
 - To copy or move items to another folder, choose **Copy to Folder…** or **Move to Folder…**.
 
@@ -289,7 +306,7 @@ Confirmations and backups are set on the [File Operations](options.md#file-opera
 
 ## Delete files
 
-1. Select the items and press `Del` (or click **🗑 Delete**, or choose **Delete…**).
+1. Select the items and press `Del` (or click **Delete**, or choose **Delete…**).
 2. In the dialog, choose which sides to delete from (**Left side**, **Right side**).
 3. Leave **Use recycle bin if possible** on to move the items to the trash, or turn it off to delete them permanently.
 4. Click **Delete**.
@@ -330,14 +347,14 @@ Press `Ins` (**New Folder…**), enter a **Name:** (default "New Folder") and cl
 - **Only in this folder**, to exclude them in this folder only.
 - **Don't show again during this session**, to skip the dialog next time.
 
-To see excluded items again, use **👁 Peek** or edit the filters. See [Filters](filters.md).
+To see excluded items again, use **Peek** or edit the filters. See [Filters](filters.md).
 
 ## Other commands
 
 - **Copy Filename** copies the full paths of the selected items to the clipboard.
 - **Ignored** marks the selected items as ignored: they are treated as same and shown with ◌. Choose it again to remove the mark.
 - **Refresh Selection** (`Shift+F5`) compares the selected items again.
-- **Edit > Refresh** (`F5`, or **⟳ Refresh** on the toolbar) compares both folders again. **Edit > Full Refresh** (`Ctrl+F5`) also clears the Ignored marks.
+- **Edit > Refresh** (`F5`, or **Refresh** on the toolbar) compares both folders again. **Edit > Full Refresh** (`Ctrl+F5`) also clears the Ignored marks.
 - **View > Log** shows a log of the operations and messages of this view. Click **Clear** to empty it.
 
 ## Compare contents
@@ -365,7 +382,7 @@ Select one or more files and choose **File Compare Report…** (on the **Actions
 
 ## Synchronize folders
 
-Click **⇆ Sync…** on the toolbar, or choose a command from **Actions > Synchronize**: **Update Right…**, **Update Left…**, **Update Both…**, **Mirror to Right…** (`Shift+Ctrl+R`) or **Mirror to Left…** (`Shift+Ctrl+L`). See [Folder Sync](folder-sync.md).
+Click **Sync…** on the toolbar, or choose a command from **Actions > Synchronize**: **Update Right…**, **Update Left…**, **Update Both…**, **Mirror to Right…** (`Shift+Ctrl+R`) or **Mirror to Left…** (`Shift+Ctrl+L`). See [Folder Sync](folder-sync.md).
 
 ## Context menus
 
@@ -373,9 +390,42 @@ Right-click a row (or press the Menu key or `Shift+F10`) to open the context men
 
 Right-click the empty area below the rows for **Refresh**, **Full Refresh**, **New Folder**, **Select All**, **Expand All**, **Collapse All** and **Legend**.
 
+## Archives
+
+These archives can be browsed like folders. Zip archives can also be copied into and deleted from, after a confirmation; everything inside other archives is read-only.
+
+| Type | Files |
+| --- | --- |
+| Zip | `.zip`, `.jar`, `.war`, `.ear` |
+| Tar | `.tar`, and tar compressed with gzip (`.tar.gz`, `.tgz`), bzip2 (`.tar.bz2`, `.tbz2`, `.tbz`), xz (`.tar.xz`, `.txz`) or zstd (`.tar.zst`, `.tzst`) |
+| 7-Zip | `.7z` |
+| RAR | `.rar` (RAR 1.3 to RAR 7; not encrypted archives or multi-volume sets) |
+| Debian package | `.deb`, `.udeb`, `.ddeb`: shown as `debian-binary` plus the folders `control` and `data`, holding the contents of `control.tar.*` and `data.tar.*` |
+| One compressed file | `.gz`, `.bz2`, `.xz`, `.zst`: shown as a folder holding the decompressed file (`app.log.gz` holds `app.log`) |
+
+These are the default names; change them in [Options › Archive Types](options.md#archive-types).
+
+Tar archives are listed by reading them through once. For tar, Debian, 7-Zip and RAR archives, the first time a file's contents are needed the whole archive is unpacked to a temporary folder, so opening a large one can take a moment. Symbolic and hard links inside tar and RAR archives are not shown.
+
+- **An archive as a base folder:** type or browse to an archive file in a path bar, or run `comparecraft a.zip folderB`. Two archive files opened together (from Home, the command line or a folder comparison) are compared as folders of their contents.
+- **A folder inside an archive:** write the path as if the archive were a folder, for example `/work/app.jar/META-INF` (on Windows `C:\work\app.jar\META-INF`). The same works for a single file, for example to open `app.jar/META-INF/MANIFEST.MF` in Text Compare.
+- **Archives inside the compared folders:** set **Session Settings › Handling › Handle archives** to **As folders**. Archive files (including single `.gz`, `.bz2` and `.xz` files) then show as folders that expand to their contents. Archives inside archives stay files.
+
+Comparing works as for other files. Zip and 7-Zip files store a CRC for each file, so **CRC comparison** of their files needs no unpacking. For tar, RAR and compressed files, and for **Binary** and **Rules-based** comparison, the files are unpacked and read.
+
+Double-click a file inside an archive to open it in a file view. It is unpacked to a temporary folder and opens read-only (marked **RO**).
+
+You can copy files and folders out of an archive (**Copy to Left/Right**, synchronizing, or the `copy` and `sync` script commands).
+
+**Changing a zip:** copying files and folders into a zip (`.zip`, `.jar`, `.war`, `.ear`) and deleting items inside one work in Folder Compare, Synchronize Folders and Folder Merge. Before running them CompareCraft asks **Change Archive**, naming the archives. Yes rewrites each archive once with all its changes: untouched entries are copied as they are, new files are compressed, and the archive file is replaced when the rewrite is complete. Replaced or deleted items don't go to the trash. No cancels all the operations.
+
+Moving or renaming items inside an archive, saving a file inside one, any change inside tar, 7-Zip, RAR or compressed files, and script commands that write inside an archive fail with "…is inside an archive, and archives are read-only".
+
+In the VS Code extension archives are compared as files.
+
 ## Session settings
 
-Choose **Session > Session Settings…** to open the **Folder Compare - Session Settings** dialog. The **⚖ Rules** button opens it on the Comparison tab, and **⛃ Filters** on the Name Filters tab.
+Choose **Session > Session Settings…** to open the **Folder Compare - Session Settings** dialog. The **Rules** button opens it on the Comparison tab, and **Filters** on the Name Filters tab.
 
 ### Specs
 
@@ -405,11 +455,13 @@ Options shown greyed out are not supported yet.
 - **Follow symbolic links** (off by default).
 - **Automatic refresh every N seconds**: refreshes the comparison automatically (at least every 5 seconds).
 
-Archives are always compared as files.
+**Handle archives** chooses how archive files (zip, tar, 7z, RAR and compressed files) inside the compared folders are shown: **As files** (default) or **As folders** of their contents. See [Archives](#archives).
 
 ### Name Filters and Other Filters
 
 These tabs set which files and folders are included in the comparison. See [Filters](filters.md).
+
+The **Name Filters** tab also holds **Reducing noise**: **Detect moved and renamed files** and **Skip items excluded by .gitignore**, both described in [Reduce comparison noise](#reduce-comparison-noise).
 
 ### Misc
 
@@ -428,4 +480,4 @@ Then click **OK** or **Apply**.
 
 ## Save the session
 
-Click **★ Save Session** or press `Shift+Ctrl+S` to save this comparison, including its settings and filters, under a name. **Session > Save Session As…** saves it under another name. See [Sessions](sessions.md).
+Click **Save Session** or press `Shift+Ctrl+S` to save this comparison, including its settings and filters, under a name. **Session > Save Session As…** saves it under another name. See [Sessions](sessions.md).

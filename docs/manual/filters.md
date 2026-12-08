@@ -11,7 +11,7 @@ By default, a new folder comparison includes everything except folders named `.g
 
 ## The Filters box
 
-The quickest way to filter is the **Filters:** box on the filter bar of Folder Compare and Folder Sync.
+The quickest way to filter is the **Filters:** box at the right end of the Folder Compare and Folder Sync toolbar.
 
 1. Click in the **Filters:** box.
 2. Type one or more masks separated by `;`.
@@ -39,17 +39,17 @@ The drop-down list of the box offers the filters you used recently and the masks
 
 ## Peek at excluded items
 
-Click **👁 Peek** on the filter bar to see what your filters are hiding. While Peek is on, the items excluded by the file filters are shown too, and the filter bar shows the badge "Peeking at excluded items". Click **👁 Peek** again to hide them.
+Click **Peek** on the toolbar to see what your filters are hiding. While Peek is on, the items excluded by the file filters are shown too, and the toolbar shows the badge "Peeking at excluded items". Click **Peek** again to hide them.
 
 ## Suppress filters
 
-Choose **View > Suppress Filters** to turn all filters off for the moment, without losing them. The filter bar shows the badge "Filters suppressed". Choose the command again to turn the filters back on.
+Choose **View > Suppress Filters** to turn all filters off for the moment, without losing them. The toolbar shows the badge "Filters suppressed". Choose the command again to turn the filters back on.
 
 While Peek or Suppress Filters is on, the **Filters:** box cannot be edited.
 
 ## Name Filters
 
-For more control, click **⛃ Filters** on the filter bar. The **Session Settings** dialog opens on the **Name Filters** tab, which has four boxes:
+For more control, click **Filters** on the toolbar. The **Session Settings** dialog opens on the **Name Filters** tab, which has four boxes:
 
 | Box | What it does |
 | --- | --- |
@@ -69,6 +69,10 @@ Below the boxes:
 - **Add To Presets…** saves the current filters as a preset. Enter a **Name:** and click **OK**. A preset with the same name is replaced.
 
 Click **OK** or **Apply** to use the filters. At the bottom of the dialog you choose whether the filters apply to this view only, also become the defaults for new folder comparisons, or are also stored in the saved session. See [Session settings in Folder Compare](folder-compare.md#session-settings).
+
+## .gitignore
+
+The **Reducing noise** group below the name filter boxes has **Skip items excluded by .gitignore**. When it is on, the `.gitignore` files of both trees are applied while the folders are listed, so `node_modules` and build output disappear without writing exclude masks. The `.git` folder is always skipped. The **.gitignore** button on the toolbar toggles the option and reloads the comparison. Nested `.gitignore` files override their parents and `!` re-includes an item. See [Reduce comparison noise](folder-compare.md#reduce-comparison-noise).
 
 ### Name filter presets
 
@@ -92,7 +96,7 @@ The **Other Filters** tab of the Session Settings dialog excludes files by date,
 - **Clone…** creates a new filter based on the selected one.
 - **Delete** removes the selected filter.
 
-When other filters are active, the filter bar shows a badge such as "+2 other filter(s)".
+When other filters are active, the toolbar shows a badge such as "+2 other filter(s)".
 
 ### Create an other filter
 
@@ -112,9 +116,9 @@ Turn on **Exclude protected operating system files (Recommended)** to leave out 
 
 ### .gitignore files
 
-**Respect .gitignore files** (on by default in folder comparisons) leaves out items ignored by Git, along with `.git` folders. The rules come from `.gitignore` files in the compared folders and their subfolders, and from `.git/info/exclude`. When a compared folder lies inside a Git repository, the `.gitignore` files between it and the repository root apply too. Deeper files take precedence, and `!` patterns re-include items as in Git.
+**Skip items excluded by .gitignore** (off by default) leaves out items ignored by Git, along with `.git` folders. The rules come from the `.gitignore` files in the compared folders and their subfolders; `.gitignore` files above the compared folders and `.git/info/exclude` are not read. Deeper files take precedence, and `!` patterns re-include items as in Git.
 
-An item is left out when the rules of **either** side ignore it. That way, build output listed in only one side's `.gitignore` does not show up as an orphan on the other side. **Suppress Filters** and **Peek** show ignored items as well. Scripts and the command line do not apply `.gitignore` rules.
+Each side is filtered by its own `.gitignore` files. An item ignored on one side only is left out there, and shows up as an orphan on the other side. Scripts and the command line do not apply `.gitignore` rules.
 
 ## Filters and snapshots
 

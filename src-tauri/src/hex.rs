@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 
 pub fn read_bytes(path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut f = fs::File::open(path)?;
+    let mut f = fs::File::open(crate::archive::resolve(path)?)?;
     f.seek(SeekFrom::Start(offset))?;
     let mut buf = Vec::with_capacity(len.min(1 << 20));
     f.take(len as u64).read_to_end(&mut buf)?;
@@ -326,6 +326,8 @@ pub struct HexAlignment {
 }
 
 pub fn hex_align(left: &str, right: &str, align: HexAlign) -> io::Result<HexAlignment> {
+    let (left, right) = (crate::archive::resolve(left)?, crate::archive::resolve(right)?);
+    let (left, right) = (&*left.to_string_lossy(), &*right.to_string_lossy());
     let ls = fs::metadata(left)?.len();
     let rs = fs::metadata(right)?.len();
     let big = ls.max(rs) > ALIGN_MEMORY_LIMIT;
@@ -335,11 +337,20 @@ pub fn hex_align(left: &str, right: &str, align: HexAlign) -> io::Result<HexAlig
     } else {
         align_bytes(&fs::read(left)?, &fs::read(right)?, align)
     };
+    Ok(alignment(ls, rs, align, map))
+}
+
+/// Aligns two in-memory buffers, such as files being edited in Hex Compare.
+pub fn align_buffers(a: &[u8], b: &[u8], align: HexAlign) -> HexAlignment {
+    alignment(a.len() as u64, b.len() as u64, align, align_bytes(a, b, align))
+}
+
+fn alignment(left_size: u64, right_size: u64, align: HexAlign, map: Vec<(u8, u64)>) -> HexAlignment {
     let mut counts = [0u64; 4];
     for &(k, n) in &map {
         counts[k as usize] += n;
     }
-    Ok(HexAlignment { left_size: ls, right_size: rs, align, map, counts })
+    HexAlignment { left_size, right_size, align, map, counts }
 }
 
 /// Streams both files and builds the positional (unaligned) map.
@@ -420,5 +431,21 @@ mod tests {
         assert_eq!(rle(&h.map), "S1 D2 S2 R2");
         assert_eq!(h.counts, [3, 0, 2, 2]);
         assert_eq!(read_bytes(b, 5, 10).unwrap(), vec![6, 7]);
+    }
+
+    #[test]
+    fn aligns_buffers_like_files() {
+        let d = tempfile::tempdir().unwrap();
+        let a: Vec<u8> = (0..300u32).map(|i| (i * 13 % 251) as u8).collect();
+        let mut b = a.clone();
+        b.splice(120..124, [0xAA, 0xBB]);
+        let (pa, pb) = (d.path().join("a"), d.path().join("b"));
+        fs::write(&pa, &a).unwrap();
+        fs::write(&pb, &b).unwrap();
+        let files = hex_align(pa.to_str().unwrap(), pb.to_str().unwrap(), HexAlign::Complete).unwrap();
+        let bufs = align_buffers(&a, &b, HexAlign::Complete);
+        assert_eq!(bufs.map, files.map);
+        assert_eq!((bufs.left_size, bufs.right_size, bufs.counts), (300, 298, files.counts));
+        assert_eq!(align_buffers(&[], &[1, 2], HexAlign::None).counts, [0, 0, 2, 0]);
     }
 }

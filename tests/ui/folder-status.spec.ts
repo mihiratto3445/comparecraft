@@ -409,6 +409,16 @@ test("differences update ancestors and remove the row from the Same filter", asy
   await expect(row).toHaveCount(0);
 });
 
+test("a folder with older content is shown as older, not newer", async ({ page, folders }) => {
+  await folders.pair("nested/older.txt", "left\n", "right\n", false);
+  await folders.open(page);
+  const row = page.locator(".frow").filter({ hasText: "nested" });
+  await expect(row.locator(".fstatus")).toHaveText("≠");
+  await expect(row.locator(".fside").first()).toHaveClass(/\bolder\b/);
+  // The side holding the newer change is shown as different (red), as in the folder legend.
+  await expect(row.locator(".fside").last()).toHaveClass(/\bdiff\b/);
+});
+
 test("only unimportant differences retain the similar verdict", async ({ page, folders }) => {
   await folders.pair("pair.txt", "hello\n", "HELLO\n");
   await folders.open(page);
@@ -481,7 +491,7 @@ test("a folder refresh restores the configured metadata comparison", async ({ pa
   await expect(page.locator(".frow .fstatus")).toHaveText("≠");
 });
 
-test("moved files are marked, counted, and can be hidden", async ({ page, folders }) => {
+test("moved files are marked, counted, and can be isolated", async ({ page, folders }) => {
   const side = (name: string) => ({ name, size: 18, modified: 1000 });
   const result: FolderResult = {
     root: { name: "", rel: "", dir: true, status: "diff", children: [
@@ -500,15 +510,20 @@ test("moved files are marked, counted, and can be hidden", async ({ page, folder
     await route.fulfill({ contentType: "application/json", body: JSON.stringify(result) });
   });
   await folders.open(page);
-  await page.locator("button", { hasText: "⊞ Expand" }).click();
+  await page.locator("button", { hasText: "Expand" }).click();
   const moved = page.locator(".frow").filter({ hasText: "moved.txt" });
   await expect(moved).toHaveCount(2);
-  await expect(moved.locator(".fstatus")).toHaveText(["⇌", "⇌"]);
-  await expect(moved.first()).toHaveAttribute("title", /Moved\/renamed: identical to left old\/moved\.txt/);
-  await expect(page.locator(".statusbar")).toContainText("1 left-only · 0 right-only · 1 moved");
-  await page.locator("button", { hasText: "⇌ Moved" }).click();
-  await expect(moved).toHaveCount(0);
-  await expect(page.locator(".frow").filter({ hasText: "gone.txt" })).toHaveCount(1);
+  // A moved orphan keeps its orphan glyph and gains an arrow to the counterpart path.
+  await expect(moved.locator(".fstatus")).toHaveText(["◨", "◧"]);
+  await expect(moved.first().locator(".fdir")).toHaveAttribute("title", "Identical content exists at old/moved.txt");
+  await expect(moved.first().locator(".fdir")).toContainText("old/moved.txt");
+  await expect(page.locator(".statusbar")).toContainText("1 moved");
+  await expect(page.locator(".statusbar")).toContainText("1 left-only · 0 right-only");
+  // The "Moved" preset isolates moved files, hiding the plain orphan.
+  await page.getByRole("button", { name: "More display filters" }).click();
+  await page.getByRole("menuitemcheckbox", { name: /Show Moved and Renamed/ }).click();
+  await expect(moved).toHaveCount(2);
+  await expect(page.locator(".frow").filter({ hasText: "gone.txt" })).toHaveCount(0);
 });
 
 test("folders are colored per side by what each side contains", async ({ page, folders }) => {
@@ -529,14 +544,14 @@ test("folders are colored per side by what each side contains", async ({ page, f
       dir("alike", "similar", [pair("s.txt", "alike/s.txt", "similar")]),
       dir("ign", "diff", [pair("i.txt", "ign/i.txt", "diff", "left")]),
     ] },
-    summary: { files: 7, same: 1, similar: 1, diff: 4, leftOnly: 1, rightOnly: 1, errors: 0 },
+    summary: { files: 7, same: 1, similar: 1, diff: 4, leftOnly: 1, rightOnly: 1, moved: 0, errors: 0 },
   };
   await page.route("**/test-invoke", async (route) => {
     if (route.request().postDataJSON().cmd !== "compare_folders") { await route.fallback(); return; }
     await route.fulfill({ contentType: "application/json", body: JSON.stringify(result) });
   });
   await folders.open(page);
-  await page.locator("button", { hasText: "⊞ Expand" }).click();
+  await page.locator("button", { hasText: "Expand" }).click();
   const sides = (rel: string) => page.locator(`.frow[title="${rel}"] .fside`);
   const expectLook = async (name: string, left: RegExp, right: RegExp, icons: [string, string]) => {
     await expect(sides(name).first()).toHaveClass(left);
@@ -565,4 +580,83 @@ test("folders are colored per side by what each side contains", async ({ page, f
   // Files keep their own newer/older colors.
   await expect(page.locator(".frow").filter({ hasText: "a.kt" }).locator(".fside").first()).toHaveClass(/\bolder\b/);
   await expect(page.locator(".frow").filter({ hasText: "a.kt" }).locator(".fside").last()).toHaveClass(/\bnewer\b/);
+});
+
+test("Diffs and Structure drop-downs filter the view and the status log records the comparison", async ({ page, folders }) => {
+  await folders.pair("same.txt", "same\n", "same\n");
+  await folders.pair("diff.txt", "left\n", "right\n");
+  await folders.pair("nested/inner.txt", "x\n", "x\n");
+  await folders.open(page);
+  const toolbar = page.locator(".tab-view:visible .toolbar");
+  const rows = page.locator(".tab-view:visible .frow");
+  await expect(rows.filter({ hasText: "same.txt" })).toHaveCount(1);
+
+  // The status log is shown by default and records loading and the outcome.
+  const logPane = page.getByRole("region", { name: "Status log" });
+  await expect(logPane).toBeVisible();
+  await expect(logPane).toContainText(`Load comparison: ${folders.left} <-> ${folders.right}`);
+  await expect(logPane).toContainText(/Comparison finished in [\d.]+ s: .*1 different/);
+
+  await toolbar.getByRole("button", { name: "More display filters" }).click();
+  await expect(page.getByRole("menuitemcheckbox", { name: /Show Right Orphans/ })).toBeVisible();
+  await page.getByRole("menuitemcheckbox", { name: /Show Differences but No Orphans/ }).click();
+  await expect(rows.filter({ hasText: "same.txt" })).toHaveCount(0);
+  await expect(rows.filter({ hasText: "diff.txt" })).toHaveCount(1);
+  await expect(toolbar.getByRole("button", { name: "Diffs", exact: true })).toHaveClass(/\bactive\b/);
+  await toolbar.getByRole("button", { name: "All", exact: true }).click();
+  await expect(rows.filter({ hasText: "same.txt" })).toHaveCount(1);
+
+  await toolbar.getByRole("button", { name: "Folder structure mode" }).click();
+  await page.getByRole("menuitemcheckbox", { name: /Ignore Folder Structure/ }).click();
+  await expect(page.locator(".tab-view:visible .toolbar .badge", { hasText: "Ignoring folder structure" })).toBeVisible();
+  await expect(logPane).toContainText("Folder structure: Ignore Folder Structure");
+  await expect(toolbar.getByRole("button", { name: "Structure", exact: true })).not.toHaveClass(/\bactive\b/);
+
+  await logPane.getByRole("button", { name: "Hide log" }).click();
+  await expect(logPane).toHaveCount(0);
+});
+
+test("Stop ends a running comparison from the toolbar or the status bar and logs it", async ({ page, folders }) => {
+  await folders.pair("a.txt", "a\n", "b\n");
+  const pending = await holdFolderComparisons(page);
+  const cancels: string[] = [];
+  await page.route("**/test-invoke", async (route) => {
+    const { cmd, args } = route.request().postDataJSON();
+    if (cmd === "cancel_folder_comparison") cancels.push(args.requestId);
+    await route.fallback();
+  });
+  await page.goto(`/tests/ui/?spec=${encodeURIComponent(JSON.stringify({ kind: "folder", paths: [folders.left, folders.right] }))}`);
+  const toolbarStop = page.locator(".toolbar").getByRole("button", { name: "Stop", exact: true });
+  const statusStop = page.locator(".statusbar").getByRole("button", { name: "Stop" });
+  await expect(toolbarStop).toBeEnabled();
+  await expect(statusStop).toBeVisible();
+  await expect.poll(() => pending.length).toBe(1);
+
+  await statusStop.click();
+  expect(cancels).toEqual([pending[0].requestId]);
+  await expect(page.locator(".folder-progress")).toHaveCount(0);
+  await expect(toolbarStop).toBeDisabled();
+  await expect(statusStop).toHaveCount(0);
+  const logPane = page.getByRole("region", { name: "Status log" });
+  await expect(logPane).toContainText("Comparison stopped.");
+  // A late answer from the stopped comparison is ignored.
+  pending[0].release();
+  await pending[0].finished;
+  await expect(page.locator(".frow")).toHaveCount(0);
+
+  // Refresh, then stop from the toolbar.
+  await page.locator(".toolbar").getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect.poll(() => pending.length).toBe(2);
+  await toolbarStop.click();
+  expect(cancels).toEqual([pending[0].requestId, pending[1].requestId]);
+  await expect(toolbarStop).toBeDisabled();
+  pending[1].release();
+});
+
+test("the status under each pane says whether that side can be edited", async ({ page, folders }) => {
+  await folders.pair("a.txt", "a\n", "a\n");
+  await page.goto(`/tests/ui/?spec=${encodeURIComponent(JSON.stringify({ kind: "folder", paths: [folders.left, folders.left + "-missing"] }))}`);
+  await expect(page.getByTestId("side-status-left")).toHaveText("Editing enabled");
+  await expect(page.getByTestId("side-status-right")).toHaveText("Editing disabled: Folder not found");
+  await expect(page.getByTestId("side-status-right")).toHaveClass(/\bdisabled\b/);
 });

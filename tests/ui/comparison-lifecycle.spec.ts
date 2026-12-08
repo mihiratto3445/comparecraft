@@ -189,6 +189,17 @@ test("unsaved edits do not change the folder, but saving does", async ({ page, f
   await expect(page.locator(".tab-view:visible .statusbar")).toContainText("1 same");
 });
 
+test("Ignore whitespace removes whitespace-only differences in one click", async ({ page, folders }) => {
+  await folders.pair("pair.txt", "a b\n", "a   b\n");
+  await folders.open(page);
+  await page.locator(".frow").dblclick();
+  const rows = page.locator(".tab-view:visible .trow.k-unimportant");
+  await expect(rows.first()).toBeVisible();
+  await page.locator(".tab-view:visible .toolbar").getByRole("button", { name: "Ignore whitespace" }).click();
+  await expect(rows).toHaveCount(0);
+  await expect(page.locator(".tab-view:visible .toolbar").getByRole("button", { name: "Ignore unimportant" })).toHaveClass(/active/);
+});
+
 test("a real file load error is propagated instead of comparing empty data as equal", async ({ page, folders }) => {
   await folders.pair("pair.txt", "same\n", "same\n");
   await folders.open(page);
@@ -289,4 +300,74 @@ test("reload updates the disk result while orphan opening preserves its status",
   await expect(page.locator(".tab-view:visible .trow").first()).toBeVisible();
   await folderTab(page).click();
   await expect(orphan.locator(".fstatus")).toHaveText("◧");
+});
+
+test("a burst of scroll events triggers one virtual-window update", async ({ page, folders }) => {
+  const lines = Array.from({ length: 500 }, (_, i) => `Line ${i}`);
+  await folders.pair("burst.txt", lines.join("\n"), lines.join("\n"));
+  await openMinimap(page, join(folders.left, "burst.txt"), join(folders.right, "burst.txt"));
+  const pane = page.locator(".tab-view:visible .tpane").first();
+  // Count distinct render batches: each update replaces the visible .trow data-ri set.
+  await pane.evaluate((el) => {
+    const seen = new Set<string>();
+    (window as Window & { __burstRenders?: number }).__burstRenders = 0;
+    new MutationObserver(() => {
+      const rows = [...el.querySelectorAll<HTMLElement>(".trow")].map((r) => r.dataset.ri).join(",");
+      if (seen.has(rows)) return;
+      seen.add(rows);
+      (window as Window & { __burstRenders?: number }).__burstRenders!++;
+    }).observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ["style"] });
+  });
+  await pane.evaluate(async (el) => {
+    for (let top = 100; top <= 2000; top += 100) {
+      el.scrollTop = top;
+      el.dispatchEvent(new Event("scroll"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  });
+  await page.waitForTimeout(200);
+  const renders = await page.evaluate(() => (window as Window & { __burstRenders?: number }).__burstRenders ?? 0);
+  // rAF coalescing keeps a burst spread across microtasks to a handful of renders
+  // (well under one per event); without it every event triggers a separate update.
+  expect(renders).toBeLessThanOrEqual(8);
+  await expect.poll(async () => (await minimapMetrics(page)).top).toBe(2000);
+});
+
+test("rapid minimap arrow presses accumulate without losing steps", async ({ page, folders }) => {
+  const lines = Array.from({ length: 500 }, (_, i) => `Line ${i}`);
+  await folders.pair("keys.txt", lines.join("\n"), lines.join("\n"));
+  await openMinimap(page, join(folders.left, "keys.txt"), join(folders.right, "keys.txt"));
+  const map = page.getByRole("scrollbar", { name: "Difference map" });
+  await map.focus();
+  // Four ArrowDown presses within one frame must scroll four rows, not one.
+  await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>(".overview")!;
+    for (let i = 0; i < 4; i++) el.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  });
+  await expect.poll(async () => (await minimapMetrics(page)).top).toBe(80);
+});
+
+test("a synced pane never pulls both panes back to an old scroll position", async ({ page, folders }) => {
+  const lines = Array.from({ length: 500 }, (_, i) => `Line ${i}`);
+  await folders.pair("sync.txt", lines.join("\n"), lines.join("\n"));
+  await openMinimap(page, join(folders.left, "sync.txt"), join(folders.right, "sync.txt"));
+  const panes = page.locator(".tab-view:visible .tpane");
+  // Rapid real scroll on the left pane: the right pane is synced programmatically and
+  // its scroll event must not be mistaken for a new user scroll at an older position.
+  await panes.first().evaluate(async (left) => {
+    const right = left.parentElement!.querySelectorAll<HTMLDivElement>(".tpane")[1];
+    // Two scrolls from the leading pane; each writes a position into the follower.
+    left.scrollTop = 100;
+    left.dispatchEvent(new Event("scroll"));
+    left.scrollTop = 200;
+    left.dispatchEvent(new Event("scroll"));
+    // The follower acknowledges the latest position, then a late echo of the older
+    // one arrives. It must be ignored rather than scrolling both panes back to 100.
+    right.dispatchEvent(new Event("scroll"));
+    right.scrollTop = 100;
+    right.dispatchEvent(new Event("scroll"));
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  });
+  await expect.poll(async () => (await minimapMetrics(page)).leftX).toBe(0);
+  await expect.poll(async () => (await minimapMetrics(page)).top).toBe(200);
 });

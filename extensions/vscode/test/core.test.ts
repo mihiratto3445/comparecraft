@@ -331,14 +331,14 @@ test("dropped URIs become local paths and anything else is refused", () => {
 });
 
 test("folder options an older helper rejects are dropped instead of failing the comparison", () => {
-  const options = { criteria: "crc", exclude: "*.tmp", respectGitignore: true, detectMoves: false };
+  const options = { criteria: "crc", exclude: "*.tmp", useGitignore: true, detectMoves: false };
   const legacy = supportedFolderOptions(options, undefined);
   assert.deepEqual(legacy.options, { criteria: "crc", exclude: "*.tmp" });
-  assert.deepEqual(legacy.dropped, ["respectGitignore", "detectMoves"]);
-  assert.deepEqual(unsupportedFolderOptions(undefined), ["respectGitignore", "detectMoves"]);
+  assert.deepEqual(legacy.dropped, ["useGitignore", "detectMoves"]);
+  assert.deepEqual(unsupportedFolderOptions(undefined), ["useGitignore", "detectMoves"]);
 
-  const advertised = ["criteria", "exclude", "respectGitignore", "detectMoves"];
+  const advertised = ["criteria", "exclude", "useGitignore", "detectMoves"];
   assert.deepEqual(supportedFolderOptions(options, advertised), { options, dropped: [] });
   assert.deepEqual(unsupportedFolderOptions(advertised), []);
-  assert.deepEqual(unsupportedFolderOptions(["criteria", "detectMoves"]), ["respectGitignore"]);
+  assert.deepEqual(unsupportedFolderOptions(["criteria", "detectMoves"]), ["useGitignore"]);
 });

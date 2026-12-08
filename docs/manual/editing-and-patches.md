@@ -28,6 +28,14 @@ When saving, CompareCraft keeps the encoding, byte order mark and line ending st
 
 The tab width used to display tab characters is the **Tab size:** setting on the [Text Editing page of the Options](options.md#text-editing).
 
+**Wrap** (**View > Word Wrap**) wraps long lines to fit the window instead of scrolling horizontally. It is off by default and is remembered per tab.
+
+### Find and replace
+
+**Search > Find…** (`Ctrl+F`) opens the find bar; **Search > Replace…** (`Ctrl+H`) adds a replace row. **Find Next** (`F3`) and **Find Previous** (`Shift+F3`) select the next or previous match, wrapping around. **Replace** replaces the selected match and selects the next one; **Replace All** replaces every match. **Match case** and **Regular expression** work as in [Text Compare](text-compare.md#find-and-replace-text).
+
+Text Edit also uses the file's [file format](file-formats.md): its load conversion command, and its trim-trailing-whitespace and spaces-to-tabs options when saving.
+
 ## View a patch
 
 A patch (or diff) file lists the changes between two versions of one or more files, as produced by version control tools. Text Patch displays it in a readable form. It is read-only.
@@ -52,4 +60,4 @@ You can also type the path of a patch file in the path bar ("Patch file (.diff, 
 | ▼ Next File | Next File | `Ctrl+N` |
 | ▲ Prev File | Previous File | `Ctrl+P` |
 
-**⟳ Reload** (`F5`, **File > Reload**) reads the patch file again.
+**Reload** (`F5`, **File > Reload**) reads the patch file again.

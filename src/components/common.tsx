@@ -1,8 +1,10 @@
 import { open, save } from "../host";
+import { normalizePath } from "../api";
 import { dropTarget, type DropItem } from "../fileDrop";
 import { createEffect, createSignal, Index, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { editorRowHeight } from "../settings";
 import { clipSpans } from "../wrap";
+import { Icon, type IconName } from "./icons";
 export { editorRowHeight };
 
 export function PathBar(props: {
@@ -25,6 +27,12 @@ export function PathBar(props: {
 }) {
   const [text, setText] = createSignal(props.value);
   createEffect(() => setText(props.value));
+  /** Commits typed text; an `sftp://` URL is committed without its password. */
+  const commitTyped = async (raw: string, onlyIfChanged: boolean) => {
+    const path = await normalizePath(raw);
+    if (path !== raw) setText(path);
+    if (!onlyIfChanged || path !== props.value) props.onCommit(path);
+  };
   const browse = async () => {
     const picked = props.saveDialog
       ? await save({ defaultPath: props.value || undefined })
@@ -57,10 +65,10 @@ export function PathBar(props: {
           spellcheck={false}
           onInput={(e) => setText(e.currentTarget.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") props.onCommit(text().trim());
+            if (e.key === "Enter") void commitTyped(text().trim(), false);
           }}
           onBlur={() => {
-            if (text().trim() !== props.value) props.onCommit(text().trim());
+            if (text().trim() !== props.value) void commitTyped(text().trim(), true);
           }}
         />
       )}
@@ -86,30 +94,95 @@ export function Btn(props: {
   disabled?: boolean;
   active?: boolean;
   kbd?: string;
+  /** Drawn above the label, as in a classic toolbar. */
+  icon?: IconName;
 }) {
   return (
     <button
       class="tb-btn"
-      classList={{ active: !!props.active }}
+      classList={{ active: !!props.active, "with-icon": !!props.icon }}
       disabled={props.disabled}
       title={props.kbd ? `${props.title} (${props.kbd})` : props.title}
       onClick={() => props.onClick()}
     >
-      {props.children}
+      <Show when={props.icon} fallback={props.children}>
+        {(name) => (
+          <>
+            <Icon name={name()} />
+            <span class="tb-text">{props.children}</span>
+          </>
+        )}
+      </Show>
     </button>
   );
+}
+
+const PANE_INTERACTIVE = "input, textarea, select, button, a, [contenteditable], [role='button']";
+
+/** Keeps a view's active side in sync with real DOM focus without intercepting native control shortcuts. */
+export function usePaneFocus<S extends string | number>(initial: S, onFocus?: (side: S) => void) {
+  const [focused, setFocused] = createSignal(initial);
+  /** Binding for a scroller shared by logical panes; exposes the active side for commands and tests. */
+  const sharedPaneProps = () => ({ "data-pane": "shared", "data-pane-side": String(focused()) });
+  const focus = (side: S, target?: HTMLElement) => {
+    setFocused(() => side);
+    onFocus?.(side);
+    if (target && document.activeElement !== target) target.focus({ preventScroll: true });
+  };
+  const paneProps = (side: S, options: { tabIndex?: number; target?: () => HTMLElement | undefined; preventDefault?: boolean } = {}) => ({
+    tabIndex: options.tabIndex ?? 0,
+    "data-pane": "",
+    "data-pane-side": String(side),
+    // Programmatic focus never bubbles; this keeps the active side in sync (e.g. after swapping sides).
+    onFocusIn: () => focus(side),
+    onMouseDown: (e: MouseEvent & { currentTarget: HTMLDivElement }) => {
+      const hit = e.target instanceof Element ? e.target : null;
+      if (hit?.closest(PANE_INTERACTIVE)) return;
+      // Logical columns share one scroller; keep the real focus boundary there.
+      if (options.preventDefault) e.preventDefault();
+      focus(side, options.target?.() ?? e.currentTarget);
+    },
+  });
+  return { focused, focus, paneProps, sharedPaneProps };
 }
 
 /** Tracks size of a scroll container and computes a virtual window. */
 export function useViewport(el: () => HTMLElement | undefined) {
   const [height, setHeight] = createSignal(600);
-  const [scrollTop, setScrollTop] = createSignal(0);
+  const [width, setWidth] = createSignal(0);
+  const [scrollTop, setTop] = createSignal(0);
+  // DOM scroll events fire at pointer/touch rate; coalesce only those updates to one
+  // per frame. Programmatic writes stay synchronous so read-modify-write sequences
+  // (keyboard navigation, jump-to-row) cannot lose a step.
+  let pending: number | undefined;
+  let nextTop = 0;
+  const setScrollTop = (top: number) => {
+    if (pending !== undefined) {
+      cancelAnimationFrame(pending);
+      pending = undefined;
+    }
+    setTop(top);
+  };
+  const onScrollTop = (top: number) => {
+    nextTop = top;
+    if (pending === undefined) pending = requestAnimationFrame(() => {
+      pending = undefined;
+      setTop(nextTop);
+    });
+  };
+  onCleanup(() => {
+    if (pending !== undefined) cancelAnimationFrame(pending);
+  });
   onMount(() => {
     const e = el();
     if (!e) return;
-    const ro = new ResizeObserver(() => setHeight(e.clientHeight));
+    const ro = new ResizeObserver(() => {
+      setHeight(e.clientHeight);
+      setWidth(e.clientWidth);
+    });
     ro.observe(e);
     setHeight(e.clientHeight);
+    setWidth(e.clientWidth);
     onCleanup(() => ro.disconnect());
   });
   const range = (count: number, rowH = editorRowHeight(), overscan = 12) => {
@@ -117,11 +190,31 @@ export function useViewport(el: () => HTMLElement | undefined) {
     const end = Math.min(count, Math.ceil((scrollTop() + height()) / rowH) + overscan);
     return { start, end };
   };
-  return { height, scrollTop, setScrollTop, range };
+  return { height, width, scrollTop, setScrollTop, onScrollTop, range };
 }
 
 /** Renders a line with highlighted UTF-16 ranges. */
-export function Highlighted(props: { text: string; spans?: [number, number][]; cls: string }) {
+/** CSS classes that draw a visible-whitespace marker over each space and tab. */
+const WS_CLASS: Record<string, string> = { " ": "ws-sp", "\t": "ws-tab" };
+
+/** Text with each space and tab wrapped in a marker span; the characters themselves are unchanged. */
+function withWhitespace(text: string): JSX.Element {
+  // "a b\tc" -> ["a", " ", "b", "\t", "c"]: each space or tab on its own, other runs kept together.
+  const parts: string[] = [];
+  [...text].forEach((c) => {
+    const last = parts.length - 1;
+    if (c in WS_CLASS || last < 0 || parts[last] in WS_CLASS) parts.push(c);
+    else parts[last] += c;
+  });
+  return parts.map((p) => (p in WS_CLASS ? <span class={WS_CLASS[p]}>{p}</span> : p));
+}
+
+/** A line's end-of-line marker for Visible Whitespace, e.g. "CRLF"; drawn by CSS so copying skips it. */
+export function EolMark(props: { eol: string }) {
+  return <span class="ws-eol" data-eol={props.eol} aria-hidden="true" />;
+}
+
+export function Highlighted(props: { text: string; spans?: [number, number][]; cls: string; ws?: boolean }) {
   const parts = () => {
     const t = props.text;
     const sp = props.spans;
@@ -136,7 +229,8 @@ export function Highlighted(props: { text: string; spans?: [number, number][]; c
     if (pos < t.length) out.push({ s: t.slice(pos), h: false });
     return out;
   };
-  return <>{parts().map((p) => (p.h ? <span class={props.cls}>{p.s}</span> : p.s))}</>;
+  const show = (s: string) => (props.ws ? withWhitespace(s) : s);
+  return <>{parts().map((p) => (p.h ? <span class={props.cls}>{show(p.s)}</span> : show(p.s)))}</>;
 }
 
 /** `Highlighted` split into one block per visual line at the UTF-16 offsets in `starts`. */

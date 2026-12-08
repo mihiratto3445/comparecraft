@@ -30,7 +30,7 @@ the same version numbers. Earlier changes are listed in the
 
 ### Fixed
 
-- With a desktop app from 0.5.0 or earlier, folder comparisons keep working: the
+- With a desktop app from 0.1.2 or earlier, folder comparisons keep working: the
   options that app doesn't support are turned off and shown disabled, and a
   notice suggests updating CompareCraft.
 - **Edit > Copy** in VS Code copies the same text as `Ctrl+C` after a long drag

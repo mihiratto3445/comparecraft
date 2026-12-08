@@ -146,12 +146,13 @@ before comparing their folders in the desktop app.
 - Folder names and icons are colored separately on each side by what the folder
   contains (newer, different or orphan files); hover over a folder for details, or
   choose **View > Legend**.
-- **Respect .gitignore files** (Session Settings > Other Filters) leaves out items
-  either side's `.gitignore` ignores, and `.git` folders. **Detect moved and
-  renamed files** (Session Settings > Comparison) pairs identical left-only and
-  right-only files and marks them **⇌**; toggle **⇌ Moved** on the toolbar to hide
-  them. Both are on by default. They need a CompareCraft desktop app released
-  after 0.5.0; with an older one they are shown disabled and a notice suggests updating.
+- **Skip items excluded by .gitignore** (Session Settings > Name Filters > Reducing
+  noise, off by default) leaves out items each side's own `.gitignore` files ignore,
+  and `.git` folders. **Detect moved and renamed files** (same group, on by default)
+  pairs identical left-only and right-only files and marks them as moved; the
+  **Moved** display filter on the toolbar shows only them. Both need a CompareCraft
+  desktop app released after 0.1.2; with an older one they are shown disabled and a
+  notice suggests updating.
 - Folder comparisons read **saved files on disk**. Unsaved editor buffers are
   shown in child text comparisons but never treated as saved-disk gutter results.
   No files are automatically saved.
@@ -263,7 +264,7 @@ start-up, and errors.
 | "CompareCraft is not installed" | Install the desktop app, or run **Locate Desktop Executable...** for portable/AppImage/custom installs. |
 | A comparison tab fails to open | Run **CompareCraft: Check Embedded Backend** from the Command Palette. Update the desktop app to match your extension version, then reopen the comparison. |
 | A view offers to open in the desktop app | Your installed app does not support that view inside VS Code yet. Update CompareCraft. |
-| **Respect .gitignore files** or **Detect moved and renamed files** is disabled | The installed desktop app is older than the extension. Update CompareCraft to use these options. |
+| **Skip items excluded by .gitignore** or **Detect moved and renamed files** is disabled | The installed desktop app is older than the extension. Update CompareCraft to use these options. |
 | A CompareCraft shortcut runs a VS Code command too, or a VS Code shortcut does nothing in a CompareCraft tab | CompareCraft handles the keys its current view uses (see [Keyboard shortcuts](#keyboard-shortcuts)). Click outside the tab, or use the Command Palette (`Ctrl+Shift+P`). |
 | Commands are missing or disabled | Trust the workspace; remote and virtual workspaces are not supported. |
 | Save in a CompareCraft tab is refused | The file changed in an editor or on disk after the tab loaded it, or (merge tabs) the result file has unsaved edits elsewhere. Save or revert, click **Refresh**, then save. |

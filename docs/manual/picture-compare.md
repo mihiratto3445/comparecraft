@@ -6,7 +6,7 @@ Picture Compare shows two images side by side and, below them, a difference pict
 
 ## Start a picture comparison
 
-- On the Home view, click the **Picture Compare** card or choose **Session > New Picture Compare**, then type a file path in each path bar and press `Enter` (or click **…** to browse).
+- On the Home view, click the **Picture Compare** icon or choose **Session > New Picture Compare**, then type a file path in each path bar and press `Enter` (or click **…** to browse).
 - Picture files (such as `.png`, `.jpg`, `.gif`, `.bmp`, `.webp` and `.svg`) open in Picture Compare automatically, from Quick compare, a folder comparison or the command line. The full list is in [File Formats](options.md#file-formats).
 - In a [Folder Compare](folder-compare.md), right-click a file and choose **Open With > Picture Compare**.
 
@@ -79,7 +79,7 @@ The rotate and flip buttons act on the current side. Click a picture to make it 
 | ⇵ Vert | Flip Vertically |
 | ⤢ Bigger | Auto Scale |
 
-**⤢ Bigger** scales the smaller picture to match the bigger one, which is useful when you compare a picture with a resized copy.
+**Scale Up** scales the smaller picture to match the bigger one, which is useful when you compare a picture with a resized copy.
 
 ## Zoom
 
@@ -90,7 +90,7 @@ The rotate and flip buttons act on the current side. Click a picture to make it 
 | 1:1 | Actual Size | `Ctrl+0` |
 | Fit | Fit to Window | |
 
-The current zoom level is shown between the **−** and **+** buttons.
+The current zoom level is shown between the **Zoom Out** and **Zoom In** buttons.
 
 ## Pixel details
 
@@ -98,8 +98,8 @@ Move the mouse over a picture to see the position (x and y) and the color values
 
 ## Other commands
 
-- **⇄ Swap** (**Session > Swap Sides**) exchanges the two pictures.
-- **⟳ Reload** (`F5`, **Session > Reload**) reads the files again.
+- **Swap** (**Session > Swap Sides**) exchanges the two pictures.
+- **Reload** (`F5`, **Session > Reload**) reads the files again.
 - **File > Open with Default Application** and **File > Show in File Manager** (on macOS: **Reveal in Finder**) act on the picture of the current side.
 
 Right-click a picture or the difference picture for a context menu with the mode commands and the other picture commands.

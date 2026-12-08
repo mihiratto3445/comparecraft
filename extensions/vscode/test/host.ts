@@ -350,10 +350,10 @@ async function folderViews(panels: EmbeddedPanels, directory: string): Promise<v
   type Tree = { name: string; moved?: string | null; children?: Tree[] };
   const names = (node: Tree): string[] => [node.name, ...(node.children ?? []).flatMap(names)];
   const compareMoves = (options: Record<string, unknown>) => invoke("compare_folders", { left: movesLeft, right: movesRight, options }) as Promise<{ root: Tree; summary: { moved?: number } }>;
-  const moves = await compareMoves({ respectGitignore: true, detectMoves: true });
+  const moves = await compareMoves({ useGitignore: true, detectMoves: true });
   assert.equal(moves.summary.moved, 1);
   assert.ok(!names(moves.root).includes("build"), "ignored folders are left out");
-  const plain = await compareMoves({ respectGitignore: false, detectMoves: false });
+  const plain = await compareMoves({ useGitignore: false, detectMoves: false });
   assert.equal(plain.summary.moved ?? 0, 0);
   assert.ok(names(plain.root).includes("build"));
   assert.deepEqual(await parent.handle("folderSupport", {}), { unsupported: [] });

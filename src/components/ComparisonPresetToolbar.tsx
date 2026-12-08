@@ -57,7 +57,8 @@ export default function ComparisonPresetToolbar(props: {
   const layout = () => {
     if (!root?.parentElement || !main || !measure) return;
     const toolbar = root.parentElement;
-    const siblings = [...toolbar.children].filter((el) => el !== root);
+    // Groups marked `data-toolbar-wrap` move to their own line when space runs out, so pins don't make room for them.
+    const siblings = [...toolbar.children].filter((el) => el !== root && !(el as HTMLElement).dataset.toolbarWrap);
     const occupied = siblings.reduce((sum, el) => sum + el.getBoundingClientRect().width + 4, 0);
     const available = Math.max(main.getBoundingClientRect().width + 64, toolbar.clientWidth - occupied - 20);
     root.style.maxWidth = `${Math.min(toolbar.clientWidth - 12, available)}px`;

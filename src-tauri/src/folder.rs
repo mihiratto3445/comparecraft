@@ -1,10 +1,10 @@
 //! Folder comparison and synchronization.
 
+use crate::archive::{self, Archive};
+use crate::remote;
 use crate::fileio::{make_backup, modified_ms, BackupSpec};
 use crate::quick::{crc32_file, files_binary_equal, rules_verdict, BINARY_DIFFERENT, BINARY_SAME, RULES_SAME, SIMILAR};
 use crate::snapshot::{self, Snapshot};
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::Match;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,12 +50,14 @@ pub struct FolderOptions {
     pub ignore_case_names: bool,
     pub follow_symlinks: bool,
     pub dot_names_first: bool,
+    /// Mark one-sided files whose identical content sits at another path as moved/renamed.
+    pub detect_moves: bool,
+    /// Skip items excluded by `.gitignore` files (and the `.git` folder).
+    pub use_gitignore: bool,
     /// Items forced to be compared with each other although their names differ ("Align With").
     pub align: Vec<Alignment>,
-    /// Exclude items ignored by either side's .gitignore files (and the `.git` folder itself).
-    pub respect_gitignore: bool,
-    /// Pair left-only and right-only files with identical contents as moved/renamed.
-    pub detect_moves: bool,
+    /// Show archive files (zip, jar, war, ear) as folders of their contents.
+    pub expand_archives: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -134,9 +137,10 @@ impl Default for FolderOptions {
             ignore_case_names: cfg!(any(windows, target_os = "macos")),
             follow_symlinks: false,
             dot_names_first: true,
+            detect_moves: true,
+            use_gitignore: false,
             align: vec![],
-            respect_gitignore: false,
-            detect_moves: false,
+            expand_archives: false,
         }
     }
 }
@@ -194,7 +198,7 @@ pub struct Node {
     /// Result of the content comparison, when the criteria compared contents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Content>,
-    /// Orphan file whose identical copy is an orphan on the other side: that node's `rel`.
+    /// Orphan whose identical content exists on the other side: that item's relative path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -228,9 +232,9 @@ pub struct Summary {
     pub same: u32,
     pub similar: u32,
     pub diff: u32,
-    /// Orphans paired as moved are counted here (one per pair), not in `left_only`/`right_only`.
     pub left_only: u32,
     pub right_only: u32,
+    /// Orphan pairs whose identical content sits at another path (counted once per pair).
     pub moved: u32,
     pub errors: u32,
 }
@@ -242,48 +246,73 @@ pub struct FolderResult {
     pub summary: Summary,
 }
 
+fn lower_chars(s: &str) -> Vec<char> {
+    s.to_lowercase().chars().collect()
+}
+
+/// Case-insensitive glob match supporting `*` and `?`, compiled once per mask.
+struct Glob {
+    chars: Vec<char>,
+    /// "*" matches everything.
+    all: bool,
+    /// "*." selects names without an extension, as in the reference tool's filters.
+    no_ext: bool,
+}
+
+impl Glob {
+    fn new(pattern: &str) -> Glob {
+        Glob { chars: lower_chars(pattern), all: pattern == "*", no_ext: pattern == "*." }
+    }
+
+    /// `n` is the already lowercased name.
+    fn matches(&self, n: &[char]) -> bool {
+        if self.all {
+            return true;
+        }
+        if self.no_ext {
+            return !n.contains(&'.');
+        }
+        let p = &self.chars;
+        let (mut pi, mut ni) = (0usize, 0usize);
+        let (mut star, mut mark) = (None, 0usize);
+        while ni < n.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+                pi += 1;
+                ni += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star = Some(pi);
+                mark = ni;
+                pi += 1;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                mark += 1;
+                ni = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+}
+
 /// Case-insensitive glob match supporting `*` and `?`.
 pub fn glob_match(pattern: &str, name: &str) -> bool {
-    // "*." selects names without an extension, as in the reference tool's filters.
-    if pattern == "*." {
-        return !name.contains('.');
-    }
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let n: Vec<char> = name.to_lowercase().chars().collect();
-    let (mut pi, mut ni) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ni;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    Glob::new(pattern).matches(&lower_chars(name))
 }
 
 struct Masks {
-    include: Vec<String>,
-    exclude_files: Vec<String>,
-    exclude_dirs: Vec<String>,
+    include: Vec<Glob>,
+    exclude_files: Vec<Glob>,
+    exclude_dirs: Vec<Glob>,
     /// Excludes anchored to the base folder (e.g. "/src/gen/" or "\docs\a.txt"), matched against the relative path.
-    exclude_rel_files: Vec<String>,
-    exclude_rel_dirs: Vec<String>,
+    exclude_rel_files: Vec<Glob>,
+    exclude_rel_dirs: Vec<Glob>,
     /// Folder include masks (name masks and base-anchored ones); both empty = all folders.
-    include_dirs: Vec<String>,
-    include_rel_dirs: Vec<String>,
+    include_dirs: Vec<Glob>,
+    include_rel_dirs: Vec<Glob>,
 }
 
 /// Normalizes a base-anchored mask to "a/b" form, or None for a plain name mask.
@@ -308,7 +337,7 @@ impl Masks {
             include.push("*".into());
         }
         let mut masks = Masks {
-            include,
+            include: include.into_iter().map(|m| Glob::new(&m)).collect(),
             exclude_files: vec![],
             exclude_dirs: vec![],
             exclude_rel_files: vec![],
@@ -323,15 +352,15 @@ impl Masks {
             match rel_mask(&body) {
                 Some(r) => {
                     if !dir_only {
-                        masks.exclude_rel_files.push(r.clone());
+                        masks.exclude_rel_files.push(Glob::new(&r));
                     }
-                    masks.exclude_rel_dirs.push(r);
+                    masks.exclude_rel_dirs.push(Glob::new(&r));
                 }
                 None => {
                     if !dir_only {
-                        masks.exclude_files.push(body.clone());
+                        masks.exclude_files.push(Glob::new(&body));
                     }
-                    masks.exclude_dirs.push(body);
+                    masks.exclude_dirs.push(Glob::new(&body));
                 }
             }
         }
@@ -340,23 +369,185 @@ impl Masks {
             for m in dir_includes {
                 let body = m.trim_end_matches(['/', '\\']);
                 match rel_mask(body) {
-                    Some(r) => masks.include_rel_dirs.push(r),
-                    None => masks.include_dirs.push(body.to_string()),
+                    Some(r) => masks.include_rel_dirs.push(Glob::new(&r)),
+                    None => masks.include_dirs.push(Glob::new(body)),
                 }
             }
         }
         masks
     }
     fn file_ok(&self, name: &str, rel: &str) -> bool {
-        self.include.iter().any(|m| glob_match(m, name))
-            && !self.exclude_files.iter().any(|m| glob_match(m, name))
-            && !self.exclude_rel_files.iter().any(|m| glob_match(m, rel))
+        let n = lower_chars(name);
+        let r = if self.exclude_rel_files.is_empty() { vec![] } else { lower_chars(rel) };
+        self.include.iter().any(|m| m.matches(&n))
+            && !self.exclude_files.iter().any(|m| m.matches(&n))
+            && !self.exclude_rel_files.iter().any(|m| m.matches(&r))
     }
     fn dir_ok(&self, name: &str, rel: &str) -> bool {
+        let n = lower_chars(name);
+        let r = if self.include_rel_dirs.is_empty() && self.exclude_rel_dirs.is_empty() { vec![] } else { lower_chars(rel) };
         let included = (self.include_dirs.is_empty() && self.include_rel_dirs.is_empty())
-            || self.include_dirs.iter().any(|m| glob_match(m, name))
-            || self.include_rel_dirs.iter().any(|m| glob_match(m, rel));
-        included && !self.exclude_dirs.iter().any(|m| glob_match(m, name)) && !self.exclude_rel_dirs.iter().any(|m| glob_match(m, rel))
+            || self.include_dirs.iter().any(|m| m.matches(&n))
+            || self.include_rel_dirs.iter().any(|m| m.matches(&r));
+        included && !self.exclude_dirs.iter().any(|m| m.matches(&n)) && !self.exclude_rel_dirs.iter().any(|m| m.matches(&r))
+    }
+}
+
+/// One pattern of a `.gitignore` file.
+#[derive(Debug, Clone)]
+struct GitRule {
+    /// Folder holding the `.gitignore`, relative to the comparison root ("" for the root).
+    base: String,
+    /// Pattern without a leading or trailing '/'.
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    /// The pattern has no '/' and therefore matches a name at any depth below `base`.
+    any_depth: bool,
+}
+
+impl GitRule {
+    fn matches(&self, rel: &str, name: &str, is_dir: bool, ci: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        let Some(below) = path_below(&self.base, rel) else { return false };
+        if self.any_depth {
+            return glob_seg_match(&self.pattern, name, ci);
+        }
+        glob_path_match(&self.pattern, below, ci)
+    }
+}
+
+/// `rel` below `base`, or None when it is not inside that folder.
+fn path_below<'a>(base: &str, rel: &'a str) -> Option<&'a str> {
+    if base.is_empty() {
+        return Some(rel);
+    }
+    rel.strip_prefix(base).and_then(|r| r.strip_prefix('/'))
+}
+
+/// Glob match of one path segment; `*` and `?` only.
+fn glob_seg_match(pattern: &str, name: &str, ci: bool) -> bool {
+    let p: Vec<char> = if ci { pattern.to_lowercase() } else { pattern.to_string() }.chars().collect();
+    let n: Vec<char> = if ci { name.to_lowercase() } else { name.to_string() }.chars().collect();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Glob match of a slash-separated path where a whole `**` segment matches any number of segments.
+fn glob_path_match(pattern: &str, path: &str, ci: bool) -> bool {
+    fn rec(pat: &[&str], path: &[&str], ci: bool) -> bool {
+        match pat.split_first() {
+            None => path.is_empty(),
+            Some((&"**", rest)) => (0..=path.len()).any(|i| rec(rest, &path[i..], ci)),
+            Some((seg, rest)) => match path.split_first() {
+                Some((name, tail)) if glob_seg_match(seg, name, ci) => rec(rest, tail, ci),
+                _ => false,
+            },
+        }
+    }
+    rec(&pattern.split('/').collect::<Vec<_>>(), &path.split('/').collect::<Vec<_>>(), ci)
+}
+
+/// Appends the patterns of one `.gitignore` file to `out`.
+fn parse_gitignore(text: &str, base: &str, out: &mut Vec<GitRule>) {
+    for line in text.lines() {
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        let mut s = line.trim_end();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let mut negated = false;
+        if let Some(rest) = s.strip_prefix('\\') {
+            // Escaped first character: a literal '#', '!' or space.
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('!') {
+            negated = true;
+            s = rest;
+        }
+        let mut dir_only = false;
+        if let Some(rest) = s.strip_suffix('/') {
+            dir_only = true;
+            s = rest;
+        }
+        let anchored = s.starts_with('/');
+        let body = s.trim_start_matches('/');
+        if body.is_empty() {
+            continue;
+        }
+        out.push(GitRule {
+            base: base.to_string(),
+            pattern: body.to_string(),
+            negated,
+            dir_only,
+            any_depth: !anchored && !body.contains('/'),
+        });
+    }
+}
+
+/// Patterns of the `.gitignore` files that apply to a folder, parents first.
+#[derive(Clone, Default)]
+pub(crate) struct GitRules {
+    rules: Vec<GitRule>,
+}
+
+impl GitRules {
+    /// Rules of `dir`, extended by its own `.gitignore` (so deeper files win).
+    fn read(&self, dir: &Loc, rel: &str, o: &FolderOptions) -> GitRules {
+        if !o.use_gitignore {
+            return self.clone();
+        }
+        let Some(path) = dir.disk() else { return self.clone() };
+        let mut rules = self.rules.clone();
+        if let Ok(text) = fs::read_to_string(path.join(".gitignore")) {
+            parse_gitignore(&text, rel, &mut rules);
+        }
+        GitRules { rules }
+    }
+
+    /// Whether an entry is excluded; as in git, the last matching pattern wins.
+    fn ignored(&self, rel: &str, name: &str, is_dir: bool, o: &FolderOptions) -> bool {
+        let mut ignored = false;
+        for rule in &self.rules {
+            if rule.matches(rel, name, is_dir, o.ignore_case_names) {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+
+    /// Rules for `rel`, built from the root down (re-comparing a single item).
+    fn at(root: &Loc, rel: &str, o: &FolderOptions) -> GitRules {
+        let mut rules = GitRules::default().read(root, "", o);
+        let mut loc = root.clone();
+        let mut cur = String::new();
+        for seg in rel.split('/').filter(|s| !s.is_empty()) {
+            loc = loc.join(seg);
+            cur = child_rel(&cur, seg);
+            rules = rules.read(&loc, &cur, o);
+        }
+        rules
     }
 }
 
@@ -416,88 +607,17 @@ impl Filter {
     }
 }
 
-/// .gitignore rules of the compared roots: each root's own files, those of its folders, and those
-/// of its ancestors up to the repository root (the first folder containing `.git`).
-struct GitIgnores {
-    roots: Vec<(PathBuf, Vec<PathBuf>)>,
-    cache: RefCell<HashMap<PathBuf, Option<Arc<Gitignore>>>>,
-}
-
-impl GitIgnores {
-    fn new(roots: &[&Loc]) -> GitIgnores {
-        let roots = roots
-            .iter()
-            .filter_map(|l| l.disk())
-            .map(|root| {
-                let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-                let mut outer = vec![];
-                if !root.join(".git").exists() {
-                    for a in root.ancestors().skip(1) {
-                        outer.push(a.to_path_buf());
-                        if a.join(".git").exists() {
-                            break;
-                        }
-                    }
-                    // Outside a repository only the compared tree's own files apply.
-                    if !outer.last().is_some_and(|a| a.join(".git").exists()) {
-                        outer.clear();
-                    }
-                }
-                (root, outer)
-            })
-            .collect();
-        GitIgnores { roots, cache: RefCell::new(HashMap::new()) }
-    }
-
-    fn load(&self, dir: &Path) -> Option<Arc<Gitignore>> {
-        if let Some(hit) = self.cache.borrow().get(dir) {
-            return hit.clone();
-        }
-        let mut b = GitignoreBuilder::new(dir);
-        let mut any = false;
-        for f in [dir.join(".gitignore"), dir.join(".git").join("info").join("exclude")] {
-            if f.is_file() && b.add(&f).is_none() {
-                any = true;
-            }
-        }
-        let gi = if any { b.build().ok().filter(|g| !g.is_empty()).map(Arc::new) } else { None };
-        self.cache.borrow_mut().insert(dir.to_path_buf(), gi.clone());
-        gi
-    }
-
-    /// Whether `rel` is ignored on any side, the deepest .gitignore taking precedence.
-    fn ignored(&self, rel: &str, is_dir: bool) -> bool {
-        let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
-        self.roots.iter().any(|(root, outer)| {
-            let path = root.join(rel);
-            let mut dirs: Vec<PathBuf> = vec![root.clone()];
-            for seg in parent.split('/').filter(|s| !s.is_empty()) {
-                dirs.push(dirs.last().unwrap().join(seg));
-            }
-            for dir in dirs.iter().rev().chain(outer.iter()) {
-                if let Some(gi) = self.load(dir) {
-                    match gi.matched(&path, is_dir) {
-                        Match::Ignore(_) => return true,
-                        Match::Whitelist(_) => return false,
-                        Match::None => {}
-                    }
-                }
-            }
-            false
-        })
-    }
-}
-
 /// Options plus the masks and filters compiled from them.
 pub(crate) struct Ctx<'a> {
     o: &'a FolderOptions,
     masks: Masks,
     filters: Vec<Filter>,
-    gitignore: Option<GitIgnores>,
     pending: RefCell<Option<HashMap<String, (Meta, Meta)>>>,
     progress: Option<&'a dyn Fn(ComparisonProgress)>,
     discovered: Cell<usize>,
     last_progress: Cell<Instant>,
+    /// Set from another thread to stop the comparison (toolbar Stop).
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> Ctx<'a> {
@@ -505,17 +625,19 @@ impl<'a> Ctx<'a> {
         let now = now_ms();
         Ctx {
             o, masks: Masks::new(o), filters: o.other_filters.iter().filter_map(|f| Filter::compile(f, now)).collect(),
-            gitignore: None, pending: RefCell::new(None), progress: None, discovered: Cell::new(0), last_progress: Cell::new(Instant::now()),
+            pending: RefCell::new(None), progress: None, discovered: Cell::new(0), last_progress: Cell::new(Instant::now()),
+            cancel: None,
         }
     }
 
-    /// Context for comparing the given roots (needed to locate their .gitignore files).
-    pub(crate) fn for_roots(o: &'a FolderOptions, roots: &[&Loc]) -> Ctx<'a> {
-        let mut cx = Ctx::new(o);
-        if o.respect_gitignore {
-            cx.gitignore = Some(GitIgnores::new(roots));
-        }
-        cx
+    /// Whether the comparison was asked to stop.
+    fn stopped(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed))
+    }
+
+    /// Fails with [`stopped_error`] once the comparison was asked to stop.
+    fn check(&self) -> io::Result<()> {
+        if self.stopped() { Err(stopped_error()) } else { Ok(()) }
     }
 
     fn notify(&self, phase: &'static str, completed: usize, total: Option<usize>, force: bool) {
@@ -535,14 +657,11 @@ impl<'a> Ctx<'a> {
     }
 
     /// Whether an entry of `parent` is listed.
-    fn accept(&self, parent: &Loc, name: &str, rel: &str, m: &Meta) -> bool {
+    fn accept(&self, parent: &Loc, name: &str, rel: &str, m: &Meta, git: &GitRules) -> bool {
         if self.o.exclude_hidden && m.protected {
             return false;
         }
-        if self.o.respect_gitignore && name == ".git" {
-            return false;
-        }
-        if self.gitignore.as_ref().is_some_and(|g| g.ignored(rel, m.is_dir)) {
+        if self.o.use_gitignore && (git.ignored(rel, name, m.is_dir, self.o) || (m.is_dir && name == ".git")) {
             return false;
         }
         if m.is_dir {
@@ -587,20 +706,34 @@ impl Meta {
     fn from_fs(m: &fs::Metadata) -> Meta {
         Meta { is_dir: m.is_dir(), len: if m.is_dir() { 0 } else { m.len() }, modified: modified_ms(m), crc: None, protected: is_protected(m) }
     }
+
+    fn from_remote(s: &remote::Stat) -> Meta {
+        Meta { is_dir: s.is_dir, len: s.len, modified: s.modified, crc: None, protected: false }
+    }
 }
 
-/// A folder on one side of a comparison: on disk or inside a snapshot.
+/// A folder (or file) on one side of a comparison: on disk, inside a snapshot, inside an archive
+/// or on an SFTP server (its `sftp://` URL).
 #[derive(Clone)]
 pub(crate) enum Loc {
     Disk(PathBuf),
     Snap(Arc<Snapshot>, String),
+    Arch(Arc<Archive>, String),
+    Remote(String),
 }
 
 impl Loc {
     fn join(&self, name: &str) -> Loc {
         match self {
+            // An archive file shown as a folder: its items are inside the archive.
+            Loc::Disk(p) if p.file_name().and_then(|n| n.to_str()).is_some_and(archive::has_archive_ext) && p.is_file() => match archive::cached(p) {
+                Ok(a) => Loc::Arch(a, name.to_string()),
+                Err(_) => Loc::Disk(p.join(name)),
+            },
             Loc::Disk(p) => Loc::Disk(p.join(name)),
             Loc::Snap(s, rel) => Loc::Snap(s.clone(), child_rel(rel, name)),
+            Loc::Arch(a, rel) => Loc::Arch(a.clone(), child_rel(rel, name)),
+            Loc::Remote(url) => Loc::Remote(format!("{}/{name}", url.trim_end_matches('/'))),
         }
     }
 
@@ -611,12 +744,24 @@ impl Loc {
     fn disk(&self) -> Option<&Path> {
         match self {
             Loc::Disk(p) => Some(p),
-            Loc::Snap(..) => None,
+            Loc::Snap(..) | Loc::Arch(..) | Loc::Remote(..) => None,
+        }
+    }
+
+    /// The contents of a file on disk or inside an archive; None for a snapshot, which has none.
+    fn content(&self) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            Loc::Disk(p) => fs::read(p).map(Some),
+            Loc::Snap(..) => Ok(None),
+            Loc::Arch(a, rel) => a.read(rel).map(Some),
+            Loc::Remote(url) => remote::read(url).map(Some),
         }
     }
 
     fn entries(&self, follow: bool) -> io::Result<Vec<(String, Meta)>> {
         match self {
+            // `is_archive` checks the extension before touching the disk.
+            Loc::Disk(file) if archive::is_archive(file) => Ok(archive::cached(file)?.children("").map(|c| c.to_vec()).unwrap_or_default()),
             Loc::Disk(dir) => {
                 let mut out = Vec::new();
                 for e in fs::read_dir(dir)?.flatten() {
@@ -628,23 +773,55 @@ impl Loc {
                 Ok(out)
             }
             Loc::Snap(s, rel) => s.children(rel).map(|c| c.to_vec()).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{rel} not found in snapshot"))),
+            Loc::Arch(a, rel) => a.children(rel).map(|c| c.to_vec()).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{rel} not found in {}", a.path.display()))),
+            Loc::Remote(url) => Ok(remote::list(url, follow)?.iter().map(|(n, s)| (n.clone(), Meta::from_remote(s))).collect()),
         }
     }
 
     /// Finds `name` inside this folder, falling back to a case-insensitive match when names are compared that way.
     fn child(&self, name: &str, o: &FolderOptions) -> Option<(String, Meta)> {
-        if let Loc::Disk(dir) = self {
+        if let Loc::Disk(dir) = self.as_folder() {
             let p = dir.join(name);
             let m = if o.follow_symlinks { fs::metadata(&p) } else { fs::symlink_metadata(&p) };
             if let Ok(m) = m {
-                return Some((name.to_string(), Meta::from_fs(&m)));
+                return Some((name.to_string(), self.expanded(name, Meta::from_fs(&m), o)));
+            }
+            if !o.ignore_case_names {
+                return None;
+            }
+        }
+        // On a server, one stat instead of listing the folder.
+        if let Loc::Remote(url) = self {
+            if let Ok(s) = remote::stat(&format!("{}/{name}", url.trim_end_matches('/'))) {
+                return Some((name.to_string(), Meta::from_remote(&s)));
             }
             if !o.ignore_case_names {
                 return None;
             }
         }
         let entries = self.entries(o.follow_symlinks).ok()?;
-        entries.iter().find(|(n, _)| n == name).or_else(|| entries.iter().find(|(n, _)| o.eq_names(n, name))).cloned()
+        let (n, m) = entries.iter().find(|(n, _)| n == name).or_else(|| entries.iter().find(|(n, _)| o.eq_names(n, name))).cloned()?;
+        let m = self.expanded(&n, m, o);
+        Some((n, m))
+    }
+
+    /// This location as a folder to look into: an archive file on disk becomes its root.
+    fn as_folder(&self) -> Loc {
+        match self {
+            Loc::Disk(p) if archive::is_archive(p) => archive::cached(p).map_or_else(|_| self.clone(), |a| Loc::Arch(a, String::new())),
+            _ => self.clone(),
+        }
+    }
+
+    /// An archive file on disk is listed as a folder when archives are expanded.
+    fn expanded(&self, name: &str, mut m: Meta, o: &FolderOptions) -> Meta {
+        // Archives inside archives stay files.
+        let on_disk = matches!(self, Loc::Disk(p) if !archive::is_archive(p));
+        if o.expand_archives && !m.is_dir && on_disk && archive::has_archive_ext(name) {
+            m.is_dir = true;
+            m.len = 0;
+        }
+        m
     }
 
     /// Side shown for a compared root.
@@ -652,12 +829,70 @@ impl Loc {
         match self {
             Loc::Disk(p) => Ok(side(shown, &Meta::from_fs(&fs::metadata(p)?))),
             Loc::Snap(s, _) => Ok(Side { name: s.root.clone(), size: 0, modified: None }),
+            Loc::Arch(a, rel) => {
+                let modified = if rel.is_empty() { fs::metadata(&a.path).ok().and_then(|m| modified_ms(&m)) } else { a.meta(rel).and_then(|m| m.modified) };
+                Ok(Side { name: shown.into(), size: 0, modified })
+            }
+            Loc::Remote(url) => Ok(side(shown, &Meta::from_remote(&remote::stat(url)?))),
         }
     }
 }
 
-/// Opens one side of a folder comparison: a folder or a snapshot file.
+/// Whether one side of a folder comparison can be changed, and why not (the status under each pane).
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SideAccess {
+    pub editable: bool,
+    /// Short explanation, e.g. "Snapshot (read-only)"; empty for a writable folder.
+    pub reason: String,
+}
+
+/// Decides [`SideAccess`] for a base folder path without changing anything on disk.
+pub fn side_access(path: &str) -> SideAccess {
+    let no = |reason: &str| SideAccess { editable: false, reason: reason.into() };
+    let yes = |reason: &str| SideAccess { editable: true, reason: reason.into() };
+    if path.trim().is_empty() {
+        return no("No folder loaded");
+    }
+    if remote::is_remote(path) {
+        return yes("Remote folder");
+    }
+    let p = Path::new(path);
+    if p.is_dir() {
+        return if dir_writable(p) { yes("") } else { no("Folder is read-only") };
+    }
+    if p.is_file() && snapshot::is_snapshot(p) {
+        return no("Snapshot (read-only)");
+    }
+    if let Some((file, _)) = archive::split(path) {
+        return if archive::is_writable(&file) { yes("Inside a zip archive: changes rewrite it") } else { no("Archive is read-only") };
+    }
+    no("Folder not found")
+}
+
+/// Whether the current user may create entries in `dir`, from its permission bits. Ownership
+/// is read from `/proc/self` where it exists (Linux); elsewhere only the read-only flag counts.
+fn dir_writable(dir: &Path) -> bool {
+    let Ok(m) = fs::metadata(dir) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(me) = fs::metadata("/proc/self") {
+            if me.uid() == 0 {
+                return true;
+            }
+            let mode = m.mode();
+            return if m.uid() == me.uid() { mode & 0o200 != 0 } else if m.gid() == me.gid() { mode & 0o020 != 0 } else { mode & 0o002 != 0 };
+        }
+    }
+    !m.permissions().readonly()
+}
+
+/// Opens one side of a folder comparison: a folder, a snapshot file, an archive file or a folder inside an archive.
 pub(crate) fn open_source(path: &str) -> io::Result<Option<Loc>> {
+    if remote::is_remote(path) {
+        return Ok(remote::stat(path)?.is_dir.then(|| Loc::Remote(path.to_string())));
+    }
     let p = Path::new(path);
     if p.is_dir() {
         return Ok(Some(Loc::Disk(p.to_path_buf())));
@@ -665,61 +900,77 @@ pub(crate) fn open_source(path: &str) -> io::Result<Option<Loc>> {
     if p.is_file() && snapshot::is_snapshot(p) {
         return Ok(Some(Loc::Snap(Arc::new(snapshot::load(p)?), String::new())));
     }
+    if let Some((file, rel)) = archive::split(path) {
+        let a = archive::cached(&file)?;
+        if !a.is_dir(&rel) {
+            return Ok(None);
+        }
+        return Ok(Some(Loc::Arch(a, rel)));
+    }
     Ok(None)
 }
 
 /// Display order of names: letters and digits first, ignoring punctuation and spaces,
 /// then accents, then punctuation, then case (lower before upper).
 pub fn name_order(a: &str, b: &str) -> Ordering {
+    name_key(a).cmp(&name_key(b)).then_with(|| a.cmp(b))
+}
+
+/// Normalized name parts: primary letters, accents, punctuation, case.
+type NameParts = (Vec<char>, Vec<String>, Vec<(bool, char)>, Vec<bool>);
+
+/// The normalized part of a display sort key, computed once per name.
+fn name_key(s: &str) -> NameParts {
     use unicode_normalization::char::is_combining_mark;
     use unicode_normalization::UnicodeNormalization;
-    struct Keys {
-        primary: Vec<char>,
-        accents: Vec<String>,
-        punct: Vec<(bool, char)>,
-        case: Vec<bool>,
-    }
-    let keys = |s: &str| {
-        let mut k = Keys { primary: vec![], accents: vec![], punct: vec![], case: vec![] };
-        for c in s.nfd() {
-            if is_combining_mark(c) {
-                if let Some(last) = k.accents.last_mut() {
-                    last.push(c);
-                }
-                continue;
+    let (mut primary, mut accents, mut punct, mut case): NameParts = (vec![], vec![], vec![], vec![]);
+    for c in s.nfd() {
+        if is_combining_mark(c) {
+            if let Some(last) = accents.last_mut() {
+                last.push(c);
             }
-            let lower = c.to_lowercase().next().unwrap_or(c);
-            if c.is_alphanumeric() {
-                k.primary.push(lower);
-                k.accents.push(String::new());
-            }
-            k.punct.push((c.is_alphanumeric(), lower));
-            k.case.push(c.is_uppercase());
+            continue;
         }
-        k
-    };
-    let (x, y) = (keys(a), keys(b));
-    x.primary.cmp(&y.primary).then_with(|| x.accents.cmp(&y.accents)).then_with(|| x.punct.cmp(&y.punct)).then_with(|| x.case.cmp(&y.case)).then_with(|| a.cmp(b))
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        if c.is_alphanumeric() {
+            primary.push(lower);
+            accents.push(String::new());
+        }
+        punct.push((c.is_alphanumeric(), lower));
+        case.push(c.is_uppercase());
+    }
+    (primary, accents, punct, case)
 }
 
-/// Folders first, then by display name order.
-fn display_name_order(a: &str, b: &str, dot_names_first: bool) -> Ordering {
-    (dot_names_first && b.starts_with('.')).cmp(&(dot_names_first && a.starts_with('.'))).then_with(|| name_order(a, b))
+/// Full display sort key of a listing entry: folders first, then dot names, then name order.
+/// Cached per entry so sorting a listing normalizes each name only once.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct DisplayKey {
+    not_dir: bool,
+    not_dot: bool,
+    name: NameParts,
+    raw: String,
 }
 
-fn entry_order(a: &(String, bool), b: &(String, bool), dot_names_first: bool) -> Ordering {
-    b.1.cmp(&a.1).then_with(|| display_name_order(&a.0, &b.0, dot_names_first))
+fn display_key(name: &str, dir: bool, dot_names_first: bool) -> DisplayKey {
+    DisplayKey {
+        not_dir: !dir,
+        not_dot: !(dot_names_first && name.starts_with('.')),
+        name: name_key(name),
+        raw: name.to_string(),
+    }
 }
 
 struct Listing {
     entries: BTreeMap<(String, bool), (String, Meta)>,
 }
 
-fn list(loc: &Loc, rel: &str, cx: &Ctx) -> io::Result<Listing> {
+fn list(loc: &Loc, rel: &str, cx: &Ctx, git: &GitRules) -> io::Result<Listing> {
     let mut entries = BTreeMap::new();
     for (name, meta) in loc.entries(cx.o.follow_symlinks)? {
+        let meta = loc.expanded(&name, meta, cx.o);
         let crel = child_rel(rel, &name);
-        if !cx.accept(loc, &name, &crel, &meta) {
+        if !cx.accept(loc, &name, &crel, &meta, git) {
             continue;
         }
         entries.insert((cx.o.name_key(&name), meta.is_dir), (name, meta));
@@ -729,12 +980,19 @@ fn list(loc: &Loc, rel: &str, cx: &Ctx) -> io::Result<Listing> {
 
 /// Recursively lists the accepted items of a folder (for snapshots), folders before their contents.
 pub(crate) fn walk(loc: &Loc, rel: &str, cx: &Ctx, out: &mut Vec<(String, Meta)>) -> io::Result<()> {
-    for (_, (name, m)) in list(loc, rel, cx)?.entries {
+    let git = GitRules::default().read(loc, rel, cx.o);
+    walk_with(loc, rel, cx, &git, out)
+}
+
+fn walk_with(loc: &Loc, rel: &str, cx: &Ctx, git: &GitRules, out: &mut Vec<(String, Meta)>) -> io::Result<()> {
+    for (_, (name, m)) in list(loc, rel, cx, git)?.entries {
         let crel = child_rel(rel, &name);
         let is_dir = m.is_dir;
         out.push((crel.clone(), m));
         if is_dir {
-            let _ = walk(&loc.join(&name), &crel, cx, out);
+            let dir = loc.join(&name);
+            let child = git.read(&dir, &crel, cx.o);
+            let _ = walk_with(&dir, &crel, cx, &child, out);
         }
     }
     Ok(())
@@ -767,13 +1025,34 @@ fn compare_files(lf: &Loc, rf: &Loc, lm: &Meta, rm: &Meta, l: &Side, r: &Side, o
     let binary = |eq: bool| if eq { (Status::Same, Some(Content::SameBinary)) } else { (Status::Diff, Some(Content::DifferentBinary)) };
     let (lp, rp) = match (lf.disk(), rf.disk()) {
         (Some(lp), Some(rp)) => (lp, rp),
+        // A file inside an archive: compare the unpacked contents, or CRCs (zips store them; tar files don't).
+        _ if !matches!(lf, Loc::Snap(..)) && !matches!(rf, Loc::Snap(..)) && matches!(o.criteria.as_str(), "binary" | "rules" | "crc") => {
+            if o.criteria == "crc" {
+                let crc = |f: &Loc, m: &Meta| -> io::Result<Option<u32>> {
+                    match (m.crc, f.disk()) {
+                        (Some(c), _) => Ok(Some(c)),
+                        (None, Some(p)) => crc32_file(p).map(Some),
+                        (None, None) => Ok(f.content()?.map(|b| crc32fast::hash(&b))),
+                    }
+                };
+                return Ok(binary(same_size && crc(lf, lm)? == crc(rf, rm)?));
+            }
+            if o.criteria == "binary" && !same_size {
+                return Ok(binary(false));
+            }
+            if l.size > RULES_SIZE_LIMIT || r.size > RULES_SIZE_LIMIT {
+                return Ok(binary(same_size && lf.content()? == rf.content()?));
+            }
+            let (a, b) = (lf.content()?.unwrap_or_default(), rf.content()?.unwrap_or_default());
+            return Ok(if o.criteria == "binary" { binary(a == b) } else { rules_status(&a, &b) });
+        }
         // A snapshot side has no content: use CRCs when both are known, else size and time.
         _ => {
             let crc = |f: &Loc, m: &Meta| -> io::Result<Option<u32>> {
                 match (m.crc, f.disk()) {
                     (Some(c), _) => Ok(Some(c)),
                     (None, Some(p)) => crc32_file(p).map(Some),
-                    (None, None) => Ok(None),
+                    (None, None) => Ok(f.content()?.map(|b| crc32fast::hash(&b))),
                 }
             };
             let has_crc = lm.crc.is_some() || rm.crc.is_some();
@@ -795,21 +1074,29 @@ fn compare_files(lf: &Loc, rf: &Loc, lm: &Meta, rm: &Meta, l: &Side, r: &Side, o
         "rules" => {
             if same_size && files_binary_equal(lp, rp)? {
                 (Status::Same, Some(Content::SameBinary))
-            } else if l.size > 32 * 1024 * 1024 || r.size > 32 * 1024 * 1024 {
+            } else if l.size > RULES_SIZE_LIMIT || r.size > RULES_SIZE_LIMIT {
                 (Status::Diff, Some(Content::Different))
             } else {
-                match rules_verdict(&fs::read(lp)?, &fs::read(rp)?) {
-                    BINARY_SAME => (Status::Same, Some(Content::SameBinary)),
-                    RULES_SAME => (Status::Same, Some(Content::Same)),
-                    SIMILAR => (Status::Similar, Some(Content::Similar)),
-                    // Binary content is compared byte for byte.
-                    BINARY_DIFFERENT => (Status::Diff, Some(Content::DifferentBinary)),
-                    _ => (Status::Diff, Some(Content::Different)),
-                }
+                rules_status(&fs::read(lp)?, &fs::read(rp)?)
             }
         }
         _ => (timesize(l, r, o), None),
     })
+}
+
+/// Files above this size are not compared with the text rules.
+const RULES_SIZE_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// Rules-based verdict for two files' contents.
+fn rules_status(a: &[u8], b: &[u8]) -> (Status, Option<Content>) {
+    match rules_verdict(a, b) {
+        BINARY_SAME => (Status::Same, Some(Content::SameBinary)),
+        RULES_SAME => (Status::Same, Some(Content::Same)),
+        SIMILAR => (Status::Similar, Some(Content::Similar)),
+        // Binary content is compared byte for byte.
+        BINARY_DIFFERENT => (Status::Diff, Some(Content::DifferentBinary)),
+        _ => (Status::Diff, Some(Content::Different)),
+    }
 }
 
 fn newer(l: &Side, r: &Side, o: &FolderOptions) -> Option<String> {
@@ -819,7 +1106,7 @@ fn newer(l: &Side, r: &Side, o: &FolderOptions) -> Option<String> {
     }
 }
 
-fn orphan_tree(parent: &Loc, rel: &str, name: &str, m: &Meta, left: bool, cx: &Ctx, sum: &mut Summary) -> Node {
+fn orphan_tree(parent: &Loc, rel: &str, name: &str, m: &Meta, left: bool, cx: &Ctx, sum: &mut Summary, git: &GitRules) -> Node {
     let s = side(name, m);
     let mut node = Node::new(name, rel, m.is_dir, if left { Status::Left } else { Status::Right });
     if left {
@@ -829,13 +1116,15 @@ fn orphan_tree(parent: &Loc, rel: &str, name: &str, m: &Meta, left: bool, cx: &C
     }
     if m.is_dir {
         let loc = parent.join(name);
-        match list(&loc, rel, cx) {
+        let child = git.read(&loc, rel, cx.o);
+        match list(&loc, rel, cx, &child) {
             Ok(l) => {
                 let mut entries: Vec<_> = l.entries.into_iter().collect();
-                entries.sort_by(|a, b| entry_order(&a.0, &b.0, cx.o.dot_names_first));
+                entries.sort_by_cached_key(|e| display_key(&e.0 .0, e.0 .1, cx.o.dot_names_first));
                 for (_, (cname, cm)) in entries {
+                    if cx.stopped() { break; }
                     let crel = format!("{rel}/{cname}");
-                    node.children.push(orphan_tree(&loc, &crel, &cname, &cm, left, cx, sum));
+                    node.children.push(orphan_tree(&loc, &crel, &cname, &cm, left, cx, sum, &child));
                 }
             }
             Err(e) => node.error = Some(e.to_string()),
@@ -848,10 +1137,11 @@ fn orphan_tree(parent: &Loc, rel: &str, name: &str, m: &Meta, left: bool, cx: &C
     node
 }
 
-fn compare_dirs(lp: &Loc, rp: &Loc, rel: &str, cx: &Ctx, sum: &mut Summary) -> io::Result<Vec<Node>> {
+fn compare_dirs(lp: &Loc, rp: &Loc, rel: &str, cx: &Ctx, sum: &mut Summary, lgit: &GitRules, rgit: &GitRules) -> io::Result<Vec<Node>> {
+    cx.check()?;
     let o = cx.o;
-    let ll = list(lp, rel, cx)?;
-    let rl = list(rp, rel, cx)?;
+    let ll = list(lp, rel, cx, lgit)?;
+    let rl = list(rp, rel, cx, rgit)?;
     // Aligned pairs: the right entry is listed under the left entry's key.
     let mut aligned: BTreeMap<(String, bool), (String, bool)> = BTreeMap::new();
     for a in o.align.iter().filter(|a| o.eq_names(&a.parent, rel)) {
@@ -864,10 +1154,11 @@ fn compare_dirs(lp: &Loc, rp: &Loc, rel: &str, cx: &Ctx, sum: &mut Summary) -> i
     }
     let hidden: Vec<&(String, bool)> = aligned.values().collect();
     let mut keys: Vec<(String, bool)> = ll.entries.keys().chain(rl.entries.keys().filter(|k| !hidden.contains(k))).cloned().collect();
-    keys.sort_by(|a, b| entry_order(a, b, o.dot_names_first));
+    keys.sort_by_cached_key(|k| display_key(&k.0, k.1, o.dot_names_first));
     keys.dedup();
     let mut out = Vec::new();
     for key in keys {
+        cx.check()?;
         let l = ll.entries.get(&key);
         let r = match aligned.get(&key) {
             Some(rk) if l.is_some() => rl.entries.get(rk),
@@ -876,9 +1167,9 @@ fn compare_dirs(lp: &Loc, rp: &Loc, rel: &str, cx: &Ctx, sum: &mut Summary) -> i
             _ => rl.entries.get(&key),
         };
         let node = match (l, r) {
-            (Some((ln, lm)), None) => orphan_tree(lp, &child_rel(rel, ln), ln, lm, true, cx, sum),
-            (None, Some((rn, rm))) => orphan_tree(rp, &child_rel(rel, rn), rn, rm, false, cx, sum),
-            (Some((ln, lm)), Some((rn, rm))) => pair_node(lp, rp, &child_rel(rel, ln), ln, lm, rn, rm, cx, sum),
+            (Some((ln, lm)), None) => orphan_tree(lp, &child_rel(rel, ln), ln, lm, true, cx, sum, lgit),
+            (None, Some((rn, rm))) => orphan_tree(rp, &child_rel(rel, rn), rn, rm, false, cx, sum, rgit),
+            (Some((ln, lm)), Some((rn, rm))) => pair_node(lp, rp, &child_rel(rel, ln), ln, lm, rn, rm, cx, sum, lgit, rgit),
             (None, None) => continue,
         };
         out.push(node);
@@ -888,7 +1179,7 @@ fn compare_dirs(lp: &Loc, rp: &Loc, rel: &str, cx: &Ctx, sum: &mut Summary) -> i
 
 /// Compares an item present on both sides (`lp`/`rp` are the parent folders).
 #[allow(clippy::too_many_arguments)]
-fn pair_node(lp: &Loc, rp: &Loc, crel: &str, ln: &str, lm: &Meta, rn: &str, rm: &Meta, cx: &Ctx, sum: &mut Summary) -> Node {
+fn pair_node(lp: &Loc, rp: &Loc, crel: &str, ln: &str, lm: &Meta, rn: &str, rm: &Meta, cx: &Ctx, sum: &mut Summary, lgit: &GitRules, rgit: &GitRules) -> Node {
     let o = cx.o;
     let ls = side(ln, lm);
     let rs = side(rn, rm);
@@ -896,9 +1187,13 @@ fn pair_node(lp: &Loc, rp: &Loc, crel: &str, ln: &str, lm: &Meta, rn: &str, rm: 
         let mut node = Node::new(ln, crel, true, Status::Same);
         node.left = Some(ls);
         node.right = Some(rs);
-        match compare_dirs(&lp.join(ln), &rp.join(rn), crel, cx, sum) {
+        let (lchild, rchild) = (lp.join(ln), rp.join(rn));
+        let lch = lgit.read(&lchild, crel, o);
+        let rch = rgit.read(&rchild, crel, o);
+        match compare_dirs(&lchild, &rchild, crel, cx, sum, &lch, &rch) {
             Ok(ch) => {
                 node.status = folder_status(&ch);
+                node.newer = if node.status == Status::Diff { content_newer(&ch) } else { None };
                 node.children = ch;
             }
             Err(e) => {
@@ -961,12 +1256,14 @@ fn item_node(left: &Loc, right: &Loc, rel: &str, cx: &Ctx) -> Option<Node> {
     let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
     let lp = left.join_rel(parent);
     let rp = right.join_rel(&right_rel(parent, o));
-    let l = lp.child(name, o).filter(|(n, m)| cx.accept(&lp, n, rel, m));
-    let r = rp.child(aligned_right(parent, name, o).unwrap_or(name), o).filter(|(n, m)| cx.accept(&rp, n, &child_rel(parent, n), m));
+    let lgit = GitRules::at(left, parent, o);
+    let rgit = GitRules::at(right, &right_rel(parent, o), o);
+    let l = lp.child(name, o).filter(|(n, m)| cx.accept(&lp, n, rel, m, &lgit));
+    let r = rp.child(aligned_right(parent, name, o).unwrap_or(name), o).filter(|(n, m)| cx.accept(&rp, n, &child_rel(parent, n), m, &rgit));
     Some(match (l, r) {
-        (Some((ln, lm)), Some((rn, rm))) if lm.is_dir == rm.is_dir => pair_node(&lp, &rp, rel, &ln, &lm, &rn, &rm, cx, &mut sum),
-        (Some((ln, lm)), _) => orphan_tree(&lp, rel, &ln, &lm, true, cx, &mut sum),
-        (None, Some((rn, rm))) => orphan_tree(&rp, rel, &rn, &rm, false, cx, &mut sum),
+        (Some((ln, lm)), Some((rn, rm))) if lm.is_dir == rm.is_dir => pair_node(&lp, &rp, rel, &ln, &lm, &rn, &rm, cx, &mut sum, &lgit, &rgit),
+        (Some((ln, lm)), _) => orphan_tree(&lp, rel, &ln, &lm, true, cx, &mut sum, &lgit),
+        (None, Some((rn, rm))) => orphan_tree(&rp, rel, &rn, &rm, false, cx, &mut sum, &rgit),
         (None, None) => return None,
     })
 }
@@ -982,7 +1279,7 @@ pub fn compare_items(left: &str, right: &str, rels: &[String], o: &FolderOptions
     let (Ok(Some(l)), Ok(Some(r))) = (open_source(left), open_source(right)) else {
         return rels.iter().map(|_| None).collect();
     };
-    let cx = Ctx::for_roots(o, &[&l, &r]);
+    let cx = Ctx::new(o);
     rels.iter().map(|rel| item_node(&l, &r, rel, &cx)).collect()
 }
 
@@ -996,6 +1293,43 @@ fn folder_status(children: &[Node]) -> Status {
     }
 }
 
+/// Newest modification time of a change below `children`, per side: a differing file counts for
+/// the side that is newer, an orphan for the side it exists on.
+fn newest_changes(children: &[Node]) -> (Option<i64>, Option<i64>) {
+    let mut l: Option<i64> = None;
+    let mut r: Option<i64> = None;
+    for c in children {
+        if c.dir {
+            let (cl, cr) = newest_changes(&c.children);
+            l = l.max(cl);
+            r = r.max(cr);
+            continue;
+        }
+        let modified = |side: &str| if side == "left" { c.left.as_ref() } else { c.right.as_ref() }.and_then(|s| s.modified);
+        match (c.status, c.newer.as_deref()) {
+            (Status::Left, _) => l = l.max(modified("left")),
+            (Status::Right, _) => r = r.max(modified("right")),
+            (Status::Diff, Some(side)) if side == "left" => l = l.max(modified("left")),
+            (Status::Diff, Some(_)) => r = r.max(modified("right")),
+            _ => {}
+        }
+    }
+    (l, r)
+}
+
+/// Side holding a folder's newest change. A folder is colored by its content, so it only shows as
+/// newer on the side whose newest difference lives there; without a timestamp winner both sides
+/// stay plain differences.
+fn content_newer(children: &[Node]) -> Option<String> {
+    match newest_changes(children) {
+        (Some(l), Some(r)) if l > r => Some("left".into()),
+        (Some(l), Some(r)) if r > l => Some("right".into()),
+        (Some(_), None) => Some("left".into()),
+        (None, Some(_)) => Some("right".into()),
+        _ => None,
+    }
+}
+
 /// A file found while flattening a tree.
 struct FlatFile {
     rel: String,
@@ -1004,12 +1338,15 @@ struct FlatFile {
     meta: Meta,
 }
 
-fn collect_files(loc: &Loc, rel: &str, cx: &Ctx, out: &mut Vec<FlatFile>) -> io::Result<()> {
-    for (_, (name, meta)) in list(loc, rel, cx)?.entries {
+fn collect_files(loc: &Loc, rel: &str, cx: &Ctx, git: &GitRules, out: &mut Vec<FlatFile>) -> io::Result<()> {
+    cx.check()?;
+    for (_, (name, meta)) in list(loc, rel, cx, git)?.entries {
         let crel = child_rel(rel, &name);
         if meta.is_dir {
             // Unreadable subfolders are skipped; there is no folder node to carry the error.
-            let _ = collect_files(&loc.join(&name), &crel, cx, out);
+            let dir = loc.join(&name);
+            let child = git.read(&dir, &crel, cx.o);
+            let _ = collect_files(&dir, &crel, cx, &child, out);
         } else {
             out.push(FlatFile { rel: crel, name, parent: loc.clone(), meta });
         }
@@ -1021,8 +1358,9 @@ fn collect_files(loc: &Loc, rel: &str, cx: &Ctx, out: &mut Vec<FlatFile>) -> io:
 fn compare_flat(left: &Loc, right: &Loc, cx: &Ctx, sum: &mut Summary) -> io::Result<Vec<Node>> {
     let o = cx.o;
     let (mut lf, mut rf) = (vec![], vec![]);
-    collect_files(left, "", cx, &mut lf)?;
-    collect_files(right, "", cx, &mut rf)?;
+    let (lgit, rgit) = (GitRules::default().read(left, "", o), GitRules::default().read(right, "", o));
+    collect_files(left, "", cx, &lgit, &mut lf)?;
+    collect_files(right, "", cx, &rgit, &mut rf)?;
     let mut groups: BTreeMap<String, (Vec<FlatFile>, Vec<FlatFile>)> = BTreeMap::new();
     for f in lf {
         groups.entry(o.name_key(&f.name)).or_default().0.push(f);
@@ -1052,9 +1390,9 @@ fn compare_flat(left: &Loc, right: &Loc, cx: &Ctx, sum: &mut Summary) -> io::Res
     let mut out = Vec::with_capacity(pairs.len());
     for (l, r) in pairs {
         let mut node = match (&l, &r) {
-            (Some(l), Some(r)) => pair_node(&l.parent, &r.parent, &l.rel, &l.name, &l.meta, &r.name, &r.meta, cx, sum),
-            (Some(l), None) => orphan_tree(&l.parent, &l.rel, &l.name, &l.meta, true, cx, sum),
-            (None, Some(r)) => orphan_tree(&r.parent, &r.rel, &r.name, &r.meta, false, cx, sum),
+            (Some(l), Some(r)) => pair_node(&l.parent, &r.parent, &l.rel, &l.name, &l.meta, &r.name, &r.meta, cx, sum, &lgit, &rgit),
+            (Some(l), None) => orphan_tree(&l.parent, &l.rel, &l.name, &l.meta, true, cx, sum, &lgit),
+            (None, Some(r)) => orphan_tree(&r.parent, &r.rel, &r.name, &r.meta, false, cx, sum, &rgit),
             (None, None) => continue,
         };
         node.left_path = l.map(|f| f.rel);
@@ -1069,179 +1407,274 @@ fn compare_flat(left: &Loc, right: &Loc, cx: &Ctx, sum: &mut Summary) -> io::Res
         node.rel = rel;
         out.push(node);
     }
-    out.sort_by(|a, b| display_name_order(&a.name, &b.name, o.dot_names_first).then_with(|| a.rel.cmp(&b.rel)));
+    out.sort_by_cached_key(|n| (display_key(&n.name, false, o.dot_names_first), n.rel.clone()));
     Ok(out)
 }
 
-fn finish_comparison(nodes: &mut [Node], left: &Loc, right: &Loc, cx: &Ctx, pending: &mut HashMap<String, (Meta, Meta)>, sum: &mut Summary, total: usize) {
+#[allow(clippy::too_many_arguments)]
+fn finish_comparison(nodes: &mut [Node], left: &Loc, right: &Loc, cx: &Ctx, pending: &mut HashMap<String, (Meta, Meta)>, sum: &mut Summary, total: usize, lgit: &GitRules, rgit: &GitRules, verdicts: &mut std::vec::IntoIter<Verdict>) {
+    // With precomputed verdicts the worker pool already reported progress.
+    let report = verdicts.len() == 0;
     for node in nodes {
+        if cx.stopped() { return; }
         if node.dir {
             let left_child = node.left.as_ref().map_or_else(|| left.clone(), |side| left.join(&side.name));
             let right_child = node.right.as_ref().map_or_else(|| right.clone(), |side| right.join(&side.name));
-            finish_comparison(&mut node.children, &left_child, &right_child, cx, pending, sum, total);
+            let lch = lgit.read(&left_child, &node.rel, cx.o);
+            let rch = rgit.read(&right_child, &node.rel, cx.o);
+            finish_comparison(&mut node.children, &left_child, &right_child, cx, pending, sum, total, &lch, &rch, verdicts);
             if node.left.is_some() && node.right.is_some() && node.error.is_none() {
                 node.status = folder_status(&node.children);
+                node.newer = if node.status == Status::Diff { content_newer(&node.children) } else { None };
             }
             continue;
         }
         if let (Some(left_side), Some(right_side)) = (&node.left, &node.right) {
             let left_rel = node.left_path.as_deref().unwrap_or(&node.rel);
             let (left_meta, right_meta) = pending.remove(left_rel).expect("discovered paired file metadata");
-            let left_parent = node.left_path.as_ref().map_or_else(|| left.clone(), |path| left.join_rel(path.rsplit_once('/').map_or("", |(parent, _)| parent)));
-            let right_parent = node.right_path.as_ref().map_or_else(|| right.clone(), |path| right.join_rel(path.rsplit_once('/').map_or("", |(parent, _)| parent)));
-            let compared = pair_node(&left_parent, &right_parent, left_rel, &left_side.name, &left_meta, &right_side.name, &right_meta, cx, sum);
-            node.status = compared.status;
-            node.newer = compared.newer;
-            node.content = compared.content;
-            node.error = compared.error;
+            let (status, content, error) = match verdicts.next() {
+                Some(v) => {
+                    sum.files += 1;
+                    match v.status {
+                        Status::Same => sum.same += 1,
+                        Status::Similar => sum.similar += 1,
+                        Status::Error => sum.errors += 1,
+                        _ => sum.diff += 1,
+                    }
+                    (v.status, v.content, v.error)
+                }
+                None => {
+                    let left_parent = node.left_path.as_ref().map_or_else(|| left.clone(), |path| left.join_rel(path.rsplit_once('/').map_or("", |(parent, _)| parent)));
+                    let right_parent = node.right_path.as_ref().map_or_else(|| right.clone(), |path| right.join_rel(path.rsplit_once('/').map_or("", |(parent, _)| parent)));
+                    let compared = pair_node(&left_parent, &right_parent, left_rel, &left_side.name, &left_meta, &right_side.name, &right_meta, cx, sum, lgit, rgit);
+                    (compared.status, compared.content, compared.error)
+                }
+            };
+            node.status = status;
+            node.newer = if status == Status::Diff { newer(left_side, right_side, cx.o) } else { None };
+            node.content = content;
+            node.error = error;
         } else {
             sum.files += 1;
             if node.left.is_some() { sum.left_only += 1 } else { sum.right_only += 1 }
         }
-        cx.notify("comparing", sum.files as usize, Some(total), false);
+        if report {
+            cx.notify("comparing", sum.files as usize, Some(total), false);
+        }
     }
 }
 
-/// An orphan file considered for move detection.
-struct MoveCandidate {
-    rel: String,
-    name: String,
-    file: Loc,
-    size: u64,
+/// A paired file whose content comparison can run on a worker thread.
+struct FileJob {
+    lp: Loc,
+    rp: Loc,
+    ln: String,
+    rn: String,
+    lm: Meta,
+    rm: Meta,
 }
 
-/// Collects the orphan files of one side (`left`), tracking each node's location on that side.
-fn move_candidates(nodes: &[Node], loc: &Loc, root: &Loc, left: bool, out: &mut Vec<MoveCandidate>) {
-    for n in nodes {
-        let Some(side) = (if left { &n.left } else { &n.right }) else { continue };
-        if n.dir {
-            move_candidates(&n.children, &loc.join(&side.name), root, left, out);
+struct Verdict {
+    status: Status,
+    content: Option<Content>,
+    error: Option<String>,
+}
+
+fn judge(j: &FileJob, o: &FolderOptions) -> Verdict {
+    let ls = side(&j.ln, &j.lm);
+    let rs = side(&j.rn, &j.rm);
+    match compare_files(&j.lp.join(&j.ln), &j.rp.join(&j.rn), &j.lm, &j.rm, &ls, &rs, o) {
+        Ok((status, content)) => Verdict { status, content, error: None },
+        Err(e) => Verdict { status: Status::Error, content: None, error: Some(e.to_string()) },
+    }
+}
+
+/// Collects the paired files in `finish_comparison` traversal order.
+fn collect_jobs(nodes: &[Node], left: &Loc, right: &Loc, pending: &HashMap<String, (Meta, Meta)>, jobs: &mut Vec<FileJob>) {
+    for node in nodes {
+        if node.dir {
+            let left_child = node.left.as_ref().map_or_else(|| left.clone(), |side| left.join(&side.name));
+            let right_child = node.right.as_ref().map_or_else(|| right.clone(), |side| right.join(&side.name));
+            collect_jobs(&node.children, &left_child, &right_child, pending, jobs);
             continue;
         }
-        let paired = n.left.is_some() && n.right.is_some();
-        if paired || side.size == 0 {
-            continue;
-        }
-        let file = match if left { &n.left_path } else { &n.right_path } {
-            Some(p) => root.join_rel(p),
-            None => loc.join(&side.name),
-        };
-        out.push(MoveCandidate { rel: n.rel.clone(), name: side.name.clone(), file, size: side.size });
-    }
-}
-
-/// CRC-32 of a file on disk, or the one recorded in a snapshot.
-fn candidate_crc(f: &Loc) -> Option<u32> {
-    match f {
-        Loc::Disk(p) => crc32_file(p).ok(),
-        Loc::Snap(s, rel) => {
-            let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-            s.children(parent)?.iter().find(|(n, _)| n == name)?.1.crc
+        if let (Some(ls), Some(rs)) = (&node.left, &node.right) {
+            let left_rel = node.left_path.as_deref().unwrap_or(&node.rel);
+            let (lm, rm) = pending.get(left_rel).expect("discovered paired file metadata");
+            let lp = node.left_path.as_ref().map_or_else(|| left.clone(), |path| left.join_rel(path.rsplit_once('/').map_or("", |(parent, _)| parent)));
+            let rp = node.right_path.as_ref().map_or_else(|| right.clone(), |path| right.join_rel(path.rsplit_once('/').map_or("", |(parent, _)| parent)));
+            jobs.push(FileJob { lp, rp, ln: ls.name.clone(), rn: rs.name.clone(), lm: lm.clone(), rm: rm.clone() });
         }
     }
 }
 
-fn same_content(a: &Loc, b: &Loc) -> bool {
-    match (a.disk(), b.disk()) {
-        (Some(x), Some(y)) => files_binary_equal(x, y).unwrap_or(false),
-        // Snapshot contents are only known by CRC, which already matched.
-        _ => true,
+/// Content verdicts in job order, computed on a small worker pool. Progress is reported from
+/// the calling thread as results arrive; orphans count as already completed.
+fn judge_all(jobs: &[FileJob], o: &FolderOptions, cx: &Ctx, total: usize) -> Vec<Verdict> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(jobs.len());
+    if threads <= 1 {
+        return jobs.iter().map_while(|j| (!cx.stopped()).then(|| judge(j, o))).collect();
     }
-}
-
-/// Pairs left-only and right-only files with identical contents (same size, CRC and bytes) and marks
-/// each with its counterpart's `rel`. Files with the same name are paired first.
-fn detect_moves(nodes: &mut [Node], left: &Loc, right: &Loc, sum: &mut Summary) {
-    let (mut lc, mut rc) = (vec![], vec![]);
-    move_candidates(nodes, left, left, true, &mut lc);
-    move_candidates(nodes, right, right, false, &mut rc);
-    let sizes: HashSet<u64> = lc.iter().map(|c| c.size).collect();
-    rc.retain(|c| sizes.contains(&c.size));
-    let sizes: HashSet<u64> = rc.iter().map(|c| c.size).collect();
-    lc.retain(|c| sizes.contains(&c.size));
-    if lc.is_empty() {
-        return;
-    }
-    let mut groups: BTreeMap<(u64, u32), (Vec<MoveCandidate>, Vec<MoveCandidate>)> = BTreeMap::new();
-    for (c, is_left) in lc.into_iter().map(|c| (c, true)).chain(rc.into_iter().map(|c| (c, false))) {
-        if let Some(crc) = candidate_crc(&c.file) {
-            let g = groups.entry((c.size, crc)).or_default();
-            if is_left { g.0.push(c) } else { g.1.push(c) }
-        }
-    }
-    let mut moved: HashMap<(bool, String), String> = HashMap::new();
-    for (_, (ls, mut rs)) in groups {
-        if rs.is_empty() {
-            continue;
-        }
-        // Same-name pairs (moves) first, then the rest in order (renames).
-        let mut rest = vec![];
-        for l in ls {
-            match rs.iter().position(|r| r.name == l.name && same_content(&l.file, &r.file)) {
-                Some(i) => {
-                    let r = rs.remove(i);
-                    moved.insert((true, l.rel.clone()), r.rel.clone());
-                    moved.insert((false, r.rel), l.rel);
+    let cancel = cx.cancel;
+    let base = total - jobs.len();
+    let queue = Mutex::new(jobs.iter().enumerate());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (queue, tx) = (&queue, tx.clone());
+            scope.spawn(move || loop {
+                if cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) { break; }
+                let next = queue.lock().unwrap_or_else(|p| p.into_inner()).next();
+                let Some((i, job)) = next else { break };
+                if tx.send((i, judge(job, o))).is_err() {
+                    break;
                 }
-                None => rest.push(l),
-            }
+            });
         }
-        for l in rest {
-            if let Some(i) = rs.iter().position(|r| same_content(&l.file, &r.file)) {
-                let r = rs.remove(i);
-                moved.insert((true, l.rel.clone()), r.rel.clone());
-                moved.insert((false, r.rel), l.rel);
-            }
+        drop(tx);
+        let mut out: Vec<Option<Verdict>> = (0..jobs.len()).map(|_| None).collect();
+        let mut completed = 0;
+        while let Ok((i, v)) = rx.recv() {
+            out[i] = Some(v);
+            completed += 1;
+            cx.notify("comparing", base + completed, Some(total), false);
         }
-    }
-    let pairs = (moved.len() / 2) as u32;
-    sum.moved += pairs;
-    sum.left_only -= pairs;
-    sum.right_only -= pairs;
-    fn mark(nodes: &mut [Node], moved: &mut HashMap<(bool, String), String>) {
-        for n in nodes {
-            if n.dir {
-                mark(&mut n.children, moved);
-            } else if n.left.is_none() || n.right.is_none() {
-                n.moved = moved.remove(&(n.left.is_some(), n.rel.clone()));
-            }
-        }
-    }
-    mark(nodes, &mut moved);
+        // A stopped comparison leaves gaps; the caller discards the partial result.
+        out.into_iter().map_while(|v| v).collect()
+    })
 }
 
 pub fn compare_folders(left: &str, right: &str, o: &FolderOptions) -> io::Result<FolderResult> {
-    compare_folders_impl(left, right, o, None)
+    compare_folders_impl(left, right, o, None, None)
+}
+
+/// Groups one-sided files of a tree by size and content checksum.
+fn orphan_checksums(nodes: &[Node], left: bool, root: &str, out: &mut HashMap<(u64, u32), Vec<String>>) {
+    for n in nodes {
+        if n.dir {
+            orphan_checksums(&n.children, left, root, out);
+            continue;
+        }
+        if n.left.is_some() && n.right.is_some() {
+            continue;
+        }
+        let Some(side) = (if left { &n.left } else { &n.right }) else { continue };
+        let rel = if left { n.left_path.as_deref().unwrap_or(&n.rel) } else { n.right_path.as_deref().unwrap_or(&n.rel) };
+        if let Ok(crc) = crc32_file(&join_rel(root, rel)) {
+            out.entry((side.size, crc)).or_default().push(rel.to_string());
+        }
+    }
+}
+
+/// Marks one-sided files whose content is identical to a one-sided file at another path, so a
+/// move or rename is not reported as an unrelated deletion plus a new file. Only unambiguous
+/// pairs (exactly one candidate of that content on each side) are matched, so several copies of
+/// the same file are not paired arbitrarily.
+fn detect_moves(nodes: &mut [Node], left: &Loc, right: &Loc, sum: &mut Summary) {
+    let (Some(lroot), Some(rroot)) = (left.disk(), right.disk()) else { return };
+    let (ls, rs) = (lroot.to_string_lossy().into_owned(), rroot.to_string_lossy().into_owned());
+    let (mut lc, mut rc) = (HashMap::new(), HashMap::new());
+    orphan_checksums(nodes, true, &ls, &mut lc);
+    orphan_checksums(nodes, false, &rs, &mut rc);
+    let mut moved: HashMap<String, String> = HashMap::new();
+    for (key, lefts) in &lc {
+        if let Some(rights) = rc.get(key) {
+            if lefts.len() == 1 && rights.len() == 1 {
+                moved.insert(lefts[0].clone(), rights[0].clone());
+                moved.insert(rights[0].clone(), lefts[0].clone());
+            }
+        }
+    }
+    if !moved.is_empty() {
+        annotate_moves(nodes, &moved, sum);
+    }
+}
+
+fn annotate_moves(nodes: &mut [Node], moved: &HashMap<String, String>, sum: &mut Summary) {
+    for n in nodes {
+        if n.dir {
+            annotate_moves(&mut n.children, moved, sum);
+            continue;
+        }
+        let key = if n.status == Status::Left {
+            n.left_path.clone().unwrap_or_else(|| n.rel.clone())
+        } else if n.status == Status::Right {
+            n.right_path.clone().unwrap_or_else(|| n.rel.clone())
+        } else {
+            continue;
+        };
+        if let Some(partner) = moved.get(&key) {
+            n.moved = Some(partner.clone());
+            // A move is one logical change, counted once for the pair.
+            if n.status == Status::Left {
+                sum.left_only = sum.left_only.saturating_sub(1);
+                sum.right_only = sum.right_only.saturating_sub(1);
+                sum.moved += 1;
+            }
+        }
+    }
 }
 
 pub fn compare_folders_with_progress(left: &str, right: &str, o: &FolderOptions, progress: &dyn Fn(ComparisonProgress)) -> io::Result<FolderResult> {
-    compare_folders_impl(left, right, o, Some(progress))
+    compare_folders_impl(left, right, o, Some(progress), None)
 }
 
-fn compare_folders_impl(left: &str, right: &str, o: &FolderOptions, progress: Option<&dyn Fn(ComparisonProgress)>) -> io::Result<FolderResult> {
+/// The error of a comparison stopped through its cancel flag.
+pub fn stopped_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Comparison stopped")
+}
+
+/// Whether an error is the one a stopped comparison ends with.
+pub fn is_stopped(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Interrupted && e.to_string() == "Comparison stopped"
+}
+
+/// Like [`compare_folders_with_progress`] (progress optional), but stops early with
+/// [`stopped_error`] once `cancel` is set. Scanning, listing and per-file comparisons check the
+/// flag between items; a single large file in progress is finished first.
+pub fn compare_folders_cancellable(left: &str, right: &str, o: &FolderOptions, progress: Option<&dyn Fn(ComparisonProgress)>, cancel: &AtomicBool) -> io::Result<FolderResult> {
+    compare_folders_impl(left, right, o, progress, Some(cancel))
+}
+
+fn compare_folders_impl(left: &str, right: &str, o: &FolderOptions, progress: Option<&dyn Fn(ComparisonProgress)>, cancel: Option<&AtomicBool>) -> io::Result<FolderResult> {
     let mut cx = Ctx::new(o);
     cx.progress = progress;
+    cx.cancel = cancel;
+    cx.check()?;
     cx.notify("scanning", 0, None, true);
     let lp = open_source(left)?.ok_or_else(|| io::Error::other(format!("Left folder not found: {left}")))?;
     let rp = open_source(right)?.ok_or_else(|| io::Error::other(format!("Right folder not found: {right}")))?;
-    if o.respect_gitignore {
-        cx.gitignore = Some(GitIgnores::new(&[&lp, &rp]));
-    }
-    if progress.is_some() { *cx.pending.borrow_mut() = Some(HashMap::new()); }
+    // Content criteria defer paired files so their verdicts can be computed in parallel.
+    let content_criteria = matches!(o.criteria.as_str(), "binary" | "crc" | "rules");
+    if progress.is_some() || content_criteria { *cx.pending.borrow_mut() = Some(HashMap::new()); }
     let mut sum = Summary::default();
-    let mut children = if o.flatten { compare_flat(&lp, &rp, &cx, &mut sum)? } else { compare_dirs(&lp, &rp, "", &cx, &mut sum)? };
+    let (lgit, rgit) = (GitRules::default().read(&lp, "", o), GitRules::default().read(&rp, "", o));
+    let mut children = if o.flatten { compare_flat(&lp, &rp, &cx, &mut sum)? } else { compare_dirs(&lp, &rp, "", &cx, &mut sum, &lgit, &rgit)? };
+    // Errors of stopped subfolders are recorded on their nodes; the flag decides.
+    cx.check()?;
     let pending = cx.pending.borrow_mut().take();
     if let Some(mut pending) = pending {
         let total = sum.files as usize;
         sum = Summary { errors: sum.errors, ..Summary::default() };
         cx.notify("comparing", 0, Some(total), true);
-        finish_comparison(&mut children, &lp, &rp, &cx, &mut pending, &mut sum, total);
+        let verdicts = if content_criteria && total > 1 {
+            let mut jobs = Vec::new();
+            collect_jobs(&children, &lp, &rp, &pending, &mut jobs);
+            judge_all(&jobs, o, &cx, total)
+        } else {
+            Vec::new()
+        };
+        cx.check()?;
+        finish_comparison(&mut children, &lp, &rp, &cx, &mut pending, &mut sum, total, &lgit, &rgit, &mut verdicts.into_iter());
+        cx.check()?;
         cx.notify("comparing", total, Some(total), true);
     }
-    if o.detect_moves {
+    if o.detect_moves && !o.flatten {
         detect_moves(&mut children, &lp, &rp, &mut sum);
+        cx.check()?;
     }
     let mut root = Node::new("", "", true, folder_status(&children));
+    root.newer = if root.status == Status::Diff { content_newer(&children) } else { None };
     root.left = Some(lp.root_side(left)?);
     root.right = Some(rp.root_side(right)?);
     root.children = children;
@@ -1287,6 +1720,10 @@ pub struct Action {
     /// touch: also apply to folder contents.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recursive: bool,
+    /// The user confirmed writing inside a zip: a copy or delete there rewrites the archive.
+    /// Without it, archives stay read-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_write: bool,
 }
 
 pub fn join_rel(root: &str, rel: &str) -> PathBuf {
@@ -1404,6 +1841,14 @@ fn copy_file_preserving(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
+    // Archives are read-only: nothing is copied into one, but files and folders copy out of it.
+    let target = to.to_string_lossy();
+    if archive::is_member(&target) {
+        return Err(archive::read_only_error(&target));
+    }
+    if let Some((file, rel)) = archive::split(&from.to_string_lossy()).filter(|(_, rel)| !rel.is_empty()) {
+        return copy_out(&*archive::cached(&file)?, &rel, to);
+    }
     let m = fs::symlink_metadata(from)?;
     if m.is_dir() {
         fs::create_dir_all(to)?;
@@ -1417,6 +1862,31 @@ pub fn copy_recursive(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether `p` is a folder on disk or a folder inside an archive.
+fn is_folder(p: &Path) -> bool {
+    p.is_dir() || archive::split(&p.to_string_lossy()).filter(|(_, rel)| !rel.is_empty()).is_some_and(|(file, rel)| archive::cached(&file).is_ok_and(|a| a.is_dir(&rel)))
+}
+
+/// Unpacks a file or folder of an archive to `to`, keeping modification times.
+fn copy_out(a: &Archive, rel: &str, to: &Path) -> io::Result<()> {
+    let meta = a.meta(rel).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{rel} not found in {}", a.path.display())))?;
+    if meta.is_dir {
+        fs::create_dir_all(to)?;
+        for (name, _) in a.children(rel).unwrap_or_default() {
+            copy_out(a, &child_rel(rel, name), &to.join(name))?;
+        }
+    } else {
+        if let Some(p) = to.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::write(to, a.read(rel)?)?;
+    }
+    if let Some(ms) = meta.modified {
+        let _ = set_mtime(to, ms);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionResult {
@@ -1427,14 +1897,117 @@ pub struct ActionResult {
     pub error: Option<String>,
 }
 
+/// The zip file and path inside it that a confirmed copy or delete writes to, if it writes into a zip.
+fn zip_write_target(a: &Action) -> Option<(PathBuf, String)> {
+    if !a.archive_write || !matches!(a.op.as_str(), "copy" | "delete") {
+        return None;
+    }
+    archive::split(&a.to).filter(|(file, rel)| !rel.is_empty() && archive::is_writable(file))
+}
+
+/// What copying `from` (on disk or inside an archive) to `rel` inside a zip puts there.
+fn zip_puts(from: &Path, rel: &str, out: &mut Vec<(String, archive::Put)>) -> io::Result<()> {
+    if let Some((file, inner)) = archive::split(&from.to_string_lossy()).filter(|(_, r)| !r.is_empty()) {
+        let a = archive::cached(&file)?;
+        return zip_puts_from_archive(&a, &inner, rel, out);
+    }
+    let m = fs::symlink_metadata(from)?;
+    if !m.is_dir() {
+        out.push((rel.to_string(), archive::Put::File(from.to_path_buf())));
+        return Ok(());
+    }
+    out.push((rel.to_string(), archive::Put::Dir(modified_ms(&m))));
+    let mut kids: Vec<_> = fs::read_dir(from)?.collect::<io::Result<_>>()?;
+    kids.sort_by_key(|e| e.file_name());
+    kids.iter().try_for_each(|e| zip_puts(&e.path(), &child_rel(rel, &e.file_name().to_string_lossy()), out))
+}
+
+fn zip_puts_from_archive(a: &Archive, inner: &str, rel: &str, out: &mut Vec<(String, archive::Put)>) -> io::Result<()> {
+    let meta = a.meta(inner).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{inner} not found in {}", a.path.display())))?;
+    if !meta.is_dir {
+        out.push((rel.to_string(), archive::Put::Bytes(a.read(inner)?, meta.modified)));
+        return Ok(());
+    }
+    out.push((rel.to_string(), archive::Put::Dir(meta.modified)));
+    a.children(inner).unwrap_or_default().iter().try_for_each(|(name, _)| zip_puts_from_archive(a, &child_rel(inner, name), &child_rel(rel, name), out))
+}
+
+/// Applies the confirmed copies and deletes inside one zip in a single rewrite, returning one result per action.
+fn write_zip_batch(file: &Path, batch: &[(&Action, String)]) -> Vec<io::Result<()>> {
+    let mut remove = Vec::new();
+    let mut put = Vec::new();
+    let prepared: Vec<io::Result<()>> = batch
+        .iter()
+        .map(|(a, rel)| match a.op.as_str() {
+            "delete" => {
+                remove.push(rel.clone());
+                Ok(())
+            }
+            _ => a.from.as_deref().ok_or_else(|| io::Error::other("copy without source")).and_then(|f| zip_puts(Path::new(f), rel, &mut put)),
+        })
+        .collect();
+    if !put.is_empty() || !remove.is_empty() {
+        if let Err(e) = archive::update_zip(file, &remove, &put) {
+            let msg = e.to_string();
+            return prepared.into_iter().map(|r| r.and_then(|_| Err(io::Error::other(msg.clone())))).collect();
+        }
+    }
+    prepared
+}
+
 /// Runs file operations. With `backup`, an existing destination file replaced by a copy or move is
-/// first saved to its backup location.
+/// first saved to its backup location. Confirmed copies and deletes inside a zip
+/// ([`Action::archive_write`]) run after the others, one rewrite per archive.
+/// A folder action that touches an SFTP location: copies in either direction and new folders.
+/// Other changes on a server (delete, move, rename, touch, permissions) aren't supported.
+fn remote_action(a: &Action, backup: Option<&BackupSpec>) -> io::Result<()> {
+    let to_remote = remote::is_remote(&a.to);
+    match (a.op.as_str(), a.from.as_deref()) {
+        ("copy", Some(from)) => {
+            if let Some(spec) = backup {
+                if to_remote {
+                    remote::backup(&a.to, spec)?;
+                } else if Path::new(&a.to).is_file() {
+                    make_backup(Path::new(&a.to), spec)?;
+                }
+            }
+            match (remote::is_remote(from), to_remote) {
+                (true, false) => remote::download_recursive(from, Path::new(&a.to)),
+                (false, true) => remote::upload_recursive(Path::new(from), &a.to),
+                _ => {
+                    // Server to server: through a temporary copy on disk.
+                    let tmp = std::env::temp_dir().join(format!("comparecraft-remote-copy-{}", std::process::id()));
+                    let _ = fs::remove_dir_all(&tmp);
+                    let item = tmp.join("item");
+                    let res = remote::download_recursive(from, &item).and_then(|()| remote::upload_recursive(&item, &a.to));
+                    let _ = fs::remove_dir_all(&tmp);
+                    res
+                }
+            }
+        }
+        ("mkdir", _) if to_remote => remote::mkdir_all(&a.to),
+        (op, from) => Err(remote::unsupported(op, if to_remote { &a.to } else { from.unwrap_or_default() })),
+    }
+}
+
 pub fn execute(actions: &[Action], use_trash: bool, backup: Option<&BackupSpec>) -> Vec<ActionResult> {
-    actions
+    let mut zips: BTreeMap<PathBuf, Vec<(usize, &Action, String)>> = BTreeMap::new();
+    actions.iter().enumerate().for_each(|(i, a)| {
+        if let Some((file, rel)) = zip_write_target(a) {
+            zips.entry(file).or_default().push((i, a, rel));
+        }
+    });
+    let mut zip_results: HashMap<usize, io::Result<()>> = HashMap::new();
+    let mut results: Vec<Option<ActionResult>> = actions
         .iter()
         .map(|a| {
+            if zip_write_target(a).is_some() {
+                return None;
+            }
             let to = Path::new(&a.to);
             let from = a.from.as_deref().map(Path::new);
+            // Archives are read-only: nothing is written inside or moved out of one (copies out are fine).
+            let from_member = a.from.as_deref().is_some_and(archive::is_member);
             let need_from = || from.ok_or_else(|| io::Error::other(format!("{} without source", a.op)));
             let backup_target = || -> io::Result<()> {
                 match backup {
@@ -1443,10 +2016,13 @@ pub fn execute(actions: &[Action], use_trash: bool, backup: Option<&BackupSpec>)
                 }
             };
             let res: io::Result<()> = match a.op.as_str() {
+                _ if archive::is_member(&a.to) => Err(archive::read_only_error(&a.to)),
+                "move" | "rename" if from_member => Err(archive::read_only_error(a.from.as_deref().unwrap_or_default())),
+                _ if remote::is_remote(&a.to) || a.from.as_deref().is_some_and(remote::is_remote) => remote_action(a, backup),
                 "copy" => need_from().and_then(|f| {
                     backup_target()?;
                     // Replacing a folder with a file (or vice versa) requires removal first.
-                    if to.exists() && to.is_dir() != f.is_dir() {
+                    if to.exists() && to.is_dir() != is_folder(f) {
                         remove(to, use_trash)?;
                     }
                     copy_recursive(f, to)
@@ -1469,9 +2045,18 @@ pub fn execute(actions: &[Action], use_trash: bool, backup: Option<&BackupSpec>)
                 "chmod" => set_mode(to, a.mode.unwrap_or(0), a.mask.unwrap_or(0o777)),
                 other => Err(io::Error::other(format!("unknown op {other}"))),
             };
-            ActionResult { rel: a.rel.clone(), op: a.op.clone(), ok: res.is_ok(), error: res.err().map(|e| e.to_string()) }
+            Some(ActionResult { rel: a.rel.clone(), op: a.op.clone(), ok: res.is_ok(), error: res.err().map(|e| e.to_string()) })
         })
-        .collect()
+        .collect();
+    zips.iter().for_each(|(file, batch)| {
+        let items: Vec<(&Action, String)> = batch.iter().map(|(_, a, rel)| (*a, rel.clone())).collect();
+        batch.iter().map(|(i, _, _)| *i).zip(write_zip_batch(file, &items)).for_each(|(i, r)| drop(zip_results.insert(i, r)));
+    });
+    zip_results.into_iter().for_each(|(i, res)| {
+        let a = &actions[i];
+        results[i] = Some(ActionResult { rel: a.rel.clone(), op: a.op.clone(), ok: res.is_ok(), error: res.err().map(|e| e.to_string()) });
+    });
+    results.into_iter().flatten().collect()
 }
 
 /// Moves a file or folder, merging into an existing target folder and falling back to copy + delete
@@ -1567,6 +2152,21 @@ pub struct ItemInfo {
 }
 
 pub fn item_info(p: &Path) -> ItemInfo {
+    let url = p.to_string_lossy();
+    if remote::is_remote(&url) {
+        return match remote::stat(&url) {
+            Ok(s) => ItemInfo { exists: true, dir: s.is_dir, size: s.len, modified: s.modified, mode: if s.is_dir { 0o755 } else { 0o644 } },
+            Err(_) => ItemInfo { exists: false, dir: false, size: 0, modified: None, mode: 0 },
+        };
+    }
+    let member = archive::split(&p.to_string_lossy()).filter(|(_, rel)| !rel.is_empty());
+    if let Some((file, rel)) = member {
+        let meta = archive::cached(&file).ok().and_then(|a| a.meta(&rel));
+        return match meta {
+            Some(m) => ItemInfo { exists: true, dir: m.is_dir, size: m.len, modified: m.modified, mode: 0o444 },
+            None => ItemInfo { exists: false, dir: false, size: 0, modified: None, mode: 0 },
+        };
+    }
     match fs::symlink_metadata(p) {
         Ok(m) => {
             #[cfg(unix)]
@@ -1597,6 +2197,46 @@ fn remove(p: &Path, use_trash: bool) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_set_cancel_flag_stops_the_comparison() {
+        let dir = std::env::temp_dir().join(format!("cc-cancel-{}", std::process::id()));
+        let (l, r) = (dir.join("l"), dir.join("r"));
+        for d in [&l, &r] {
+            fs::create_dir_all(d.join("sub")).unwrap();
+            for i in 0..20 { fs::write(d.join(format!("sub/f{i}.txt")), format!("{i}")).unwrap(); }
+        }
+        let (ls, rs) = (l.to_string_lossy().into_owned(), r.to_string_lossy().into_owned());
+        let flag = AtomicBool::new(true);
+        for criteria in ["timesize", "binary"] {
+            let o = FolderOptions { criteria: criteria.into(), ..FolderOptions::default() };
+            let err = compare_folders_cancellable(&ls, &rs, &o, None, &flag).unwrap_err();
+            assert!(is_stopped(&err), "{criteria}: {err}");
+        }
+        // Stopping from inside progress: the flag is set as soon as comparing starts.
+        let flag = AtomicBool::new(false);
+        let o = FolderOptions { criteria: "binary".into(), ..FolderOptions::default() };
+        let err = compare_folders_cancellable(&ls, &rs, &o, Some(&|p: ComparisonProgress| if p.phase == "comparing" { flag.store(true, AtomicOrdering::Relaxed) }), &flag).unwrap_err();
+        assert!(is_stopped(&err));
+        // An unset flag gives the same result as a plain comparison.
+        let clear = AtomicBool::new(false);
+        let a = serde_json::to_value(compare_folders_cancellable(&ls, &rs, &o, None, &clear).unwrap()).unwrap();
+        let b = serde_json::to_value(compare_folders(&ls, &rs, &o).unwrap()).unwrap();
+        assert_eq!(a, b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn side_access_explains_why_a_side_cannot_be_changed() {
+        let dir = std::env::temp_dir().join(format!("cc-access-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        assert_eq!(side_access(&d), SideAccess { editable: true, reason: String::new() });
+        assert!(!side_access("").editable);
+        assert_eq!(side_access("").reason, "No folder loaded");
+        assert_eq!(side_access(&format!("{d}/missing")).reason, "Folder not found");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn progress_preserves_results_and_reports_completed_total() {
         let (_directory, left, right) = fixture();
@@ -1657,85 +2297,13 @@ mod tests {
         }
     }
 
-    fn all_rels(n: &Node, out: &mut Vec<String>) {
-        for c in &n.children {
-            out.push(c.rel.clone());
-            all_rels(c, out);
-        }
-    }
-
-    fn find_rel<'a>(n: &'a Node, rel: &str, left: bool) -> &'a Node {
-        fn go<'a>(n: &'a Node, rel: &str, left: bool) -> Option<&'a Node> {
-            n.children.iter().find_map(|c| if c.rel == rel && c.left.is_some() == left { Some(c) } else { go(c, rel, left) })
-        }
-        go(n, rel, left).unwrap_or_else(|| panic!("{rel} not found"))
-    }
-
-    #[test]
-    fn detects_moved_and_renamed_files() {
-        let d = tempfile::tempdir().unwrap();
-        let (l, r) = (d.path().join("l"), d.path().join("r"));
-        write(&l.join("a/x.txt"), "hello world");
-        write(&r.join("b/x.txt"), "hello world");
-        write(&l.join("old.txt"), "rename me");
-        write(&r.join("new.txt"), "rename me");
-        write(&l.join("gone.txt"), "gone");
-        write(&r.join("added.txt"), "added");
-        write(&l.join("e1.txt"), "");
-        write(&r.join("e2.txt"), "");
-        write(&l.join("d1.txt"), "aaaa");
-        write(&r.join("d2.txt"), "bbbb");
-        let o = FolderOptions { detect_moves: true, ..Default::default() };
-        let (ls, rs) = (l.to_string_lossy(), r.to_string_lossy());
-        for res in [compare_folders(&ls, &rs, &o).unwrap(), compare_folders_with_progress(&ls, &rs, &o, &|_| {}).unwrap()] {
-            assert_eq!((res.summary.moved, res.summary.left_only, res.summary.right_only), (2, 3, 3));
-            assert_eq!(find_rel(&res.root, "a/x.txt", true).moved.as_deref(), Some("b/x.txt"));
-            assert_eq!(find_rel(&res.root, "b/x.txt", false).moved.as_deref(), Some("a/x.txt"));
-            assert_eq!(find_rel(&res.root, "new.txt", false).moved.as_deref(), Some("old.txt"));
-            for (rel, left) in [("gone.txt", true), ("e1.txt", true), ("d1.txt", true), ("d2.txt", false)] {
-                assert_eq!(find_rel(&res.root, rel, left).moved, None, "{rel}");
-            }
-        }
-        let off = compare_folders(&ls, &rs, &FolderOptions::default()).unwrap();
-        assert_eq!((off.summary.moved, off.summary.left_only), (0, 5));
-    }
-
-    #[test]
-    fn respects_gitignore_files_of_both_sides_and_the_enclosing_repository() {
-        let d = tempfile::tempdir().unwrap();
-        let repo = d.path().join("repo");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        write(&repo.join(".gitignore"), "build/\n*.log\n!keep.log\n");
-        let (l, r) = (repo.join("proj"), d.path().join("other"));
-        write(&r.join(".gitignore"), "tmp/\n");
-        for side in [&l, &r] {
-            for f in ["build/out.txt", "a.log", "keep.log", "src/main.rs", "src/gen.rs", "tmp/x.txt"] {
-                write(&side.join(f), f);
-            }
-        }
-        write(&r.join(".git/HEAD"), "ref");
-        write(&l.join("src/.gitignore"), "gen.rs\n");
-        let o = FolderOptions { respect_gitignore: true, ..Default::default() };
-        let res = compare_folders(&l.to_string_lossy(), &r.to_string_lossy(), &o).unwrap();
-        let mut rels = vec![];
-        all_rels(&res.root, &mut rels);
-        rels.sort();
-        assert_eq!(rels, vec![".gitignore", "keep.log", "src", "src/.gitignore", "src/main.rs"]);
-        let res = compare_folders(&l.to_string_lossy(), &r.to_string_lossy(), &FolderOptions::default()).unwrap();
-        assert_eq!(res.summary.files, 9);
-        // The left side is cut off from the enclosing repository once it is a repository itself.
-        write(&l.join(".git/HEAD"), "ref");
-        let res = compare_folders(&l.to_string_lossy(), &r.to_string_lossy(), &o).unwrap();
-        assert!(find_rel(&res.root, "a.log", true).left.is_some());
-    }
-
     #[test]
     fn name_order_dot_prefix_groups_follow_folders_first() {
         let entries = vec![("api", true), ("README.md", false), (".vscode", true), (".git", false), (".github", true), ("app.yml", false), (".env", false), (".streamlit", true)];
         let mut entries: Vec<_> = entries.into_iter().map(|(name, dir)| (name.to_string(), dir)).collect();
-        entries.sort_by(|a, b| super::entry_order(a, b, true));
+        entries.sort_by_cached_key(|entry| super::display_key(&entry.0, entry.1, true));
         assert_eq!(entries.iter().map(|entry| entry.0.as_str()).collect::<Vec<_>>(), [".github", ".streamlit", ".vscode", "api", ".env", ".git", "app.yml", "README.md"]);
-        entries.sort_by(|a, b| super::entry_order(a, b, false));
+        entries.sort_by_cached_key(|entry| super::display_key(&entry.0, entry.1, false));
         assert_eq!(entries.iter().map(|entry| entry.0.as_str()).collect::<Vec<_>>(), ["api", ".github", ".streamlit", ".vscode", "app.yml", ".env", ".git", "README.md"]);
     }
 
@@ -1869,6 +2437,74 @@ mod tests {
     }
 
     #[test]
+    fn gitignore_hides_listed_items() {
+        let d = tempfile::tempdir().unwrap();
+        let (l, r) = (d.path().join("L"), d.path().join("R"));
+        for base in [&l, &r] {
+            write(&base.join(".gitignore"), "node_modules/\n*.log\n!keep.log\n/build\ndocs/**/*.tmp\n");
+            write(&base.join("src/main.rs"), "same");
+            write(&base.join("sub/.gitignore"), "*.tmp\n");
+            write(&base.join(".git/HEAD"), "ref");
+        }
+        for name in ["node_modules/x.js", "sub/debug.log", "sub/keep.log", "build/out.bin", "docs/a/b.tmp", "sub/scratch.tmp"] {
+            write(&l.join(name), "only left");
+        }
+        let (ls, rs) = (l.to_string_lossy().into_owned(), r.to_string_lossy().into_owned());
+        let listed = |use_gitignore: bool| -> Vec<String> {
+            let o = FolderOptions { use_gitignore, ignore_case_names: false, ..Default::default() };
+            let res = compare_folders(&ls, &rs, &o).unwrap();
+            let mut v = vec![];
+            fn all(n: &Node, v: &mut Vec<String>) {
+                for c in &n.children {
+                    v.push(c.rel.clone());
+                    all(c, v);
+                }
+            }
+            all(&res.root, &mut v);
+            v.sort();
+            v
+        };
+        let on = listed(true);
+        for hidden in ["node_modules", "node_modules/x.js", "sub/debug.log", "build", "docs/a/b.tmp", "sub/scratch.tmp", ".git", ".git/HEAD"] {
+            assert!(!on.contains(&hidden.to_string()), "{hidden} should be ignored: {on:?}");
+        }
+        for shown in [".gitignore", "sub/.gitignore", "src/main.rs", "sub/keep.log"] {
+            assert!(on.contains(&shown.to_string()), "{shown} should be listed: {on:?}");
+        }
+        let off = listed(false);
+        assert!(off.iter().any(|r| r == "node_modules/x.js") && off.iter().any(|r| r == "sub/debug.log"));
+        // A single re-compared item follows the same rules.
+        let o = FolderOptions { use_gitignore: true, ignore_case_names: false, ..Default::default() };
+        assert!(compare_item(&ls, &rs, "sub/debug.log", &o).is_none());
+        assert!(compare_item(&ls, &rs, "sub/keep.log", &o).is_some());
+    }
+
+    #[test]
+    fn detects_moves_and_renames() {
+        let d = tempfile::tempdir().unwrap();
+        let (l, r) = (d.path().join("L"), d.path().join("R"));
+        write(&l.join("old/name.txt"), "moved content");
+        write(&r.join("new/place.txt"), "moved content");
+        write(&l.join("a.txt"), "a");
+        write(&r.join("a.txt"), "a");
+        let (ls, rs) = (l.to_string_lossy().into_owned(), r.to_string_lossy().into_owned());
+        let res = compare_folders(&ls, &rs, &FolderOptions { ignore_case_names: false, ..Default::default() }).unwrap();
+        assert_eq!(find(&res.root, "old/name.txt").moved.as_deref(), Some("new/place.txt"));
+        assert_eq!(find(&res.root, "new/place.txt").moved.as_deref(), Some("old/name.txt"));
+        // The item keeps its orphan status, but the pair counts once as a move.
+        assert_eq!(find(&res.root, "old/name.txt").status, Status::Left);
+        assert_eq!((res.summary.left_only, res.summary.right_only, res.summary.moved), (0, 0, 1));
+        let plain = compare_folders(&ls, &rs, &FolderOptions { detect_moves: false, ignore_case_names: false, ..Default::default() }).unwrap();
+        assert!(find(&plain.root, "old/name.txt").moved.is_none());
+        assert_eq!((plain.summary.left_only, plain.summary.right_only, plain.summary.moved), (1, 1, 0));
+        // Two identical candidates on a side are ambiguous and stay unpaired.
+        write(&r.join("dup/copy1.txt"), "moved content");
+        let res = compare_folders(&ls, &rs, &FolderOptions { ignore_case_names: false, ..Default::default() }).unwrap();
+        assert_eq!(res.summary.moved, 0);
+        assert!(find(&res.root, "old/name.txt").moved.is_none());
+    }
+
+    #[test]
     fn compares_and_syncs() {
         let (_d, l, r) = fixture();
         let o = FolderOptions { exclude: ".git/".into(), criteria: "rules".into(), ..Default::default() };
@@ -1899,6 +2535,44 @@ mod tests {
     }
 
     #[test]
+    fn folders_are_colored_by_the_newest_change_below_them() {
+        let d = tempfile::tempdir().unwrap();
+        let l = d.path().join("L");
+        let r = d.path().join("R");
+        // The only difference below "old" is older on the left.
+        write(&l.join("old/sub/x.txt"), "left");
+        write(&r.join("old/sub/x.txt"), "right");
+        set_time(&l.join("old/sub/x.txt"), 5000);
+        set_time(&r.join("old/sub/x.txt"), 10);
+        // The only difference below "mixed" is a file the right side does not have.
+        write(&l.join("mixed/keep.txt"), "same");
+        write(&r.join("mixed/keep.txt"), "same");
+        set_time(&l.join("mixed/keep.txt"), 10);
+        set_time(&r.join("mixed/keep.txt"), 10);
+        write(&l.join("mixed/x.txt"), "x");
+        set_time(&l.join("mixed/x.txt"), 10);
+        // Equal timestamps have no winner, so "tie" keeps both sides red.
+        write(&l.join("tie/x.txt"), "left");
+        write(&r.join("tie/x.txt"), "right");
+        set_time(&l.join("tie/x.txt"), 10);
+        set_time(&r.join("tie/x.txt"), 10);
+        let (ls, rs) = (l.to_string_lossy().into_owned(), r.to_string_lossy().into_owned());
+        let root = compare_folders(&ls, &rs, &FolderOptions::default()).unwrap().root;
+        assert_eq!(find(&root, "old").status, Status::Diff);
+        assert_eq!(find(&root, "old").newer.as_deref(), Some("right"));
+        assert_eq!(find(&root, "old/sub").newer.as_deref(), Some("right"));
+        assert_eq!(find(&root, "mixed").status, Status::Diff);
+        assert_eq!(find(&root, "mixed").newer.as_deref(), Some("left"));
+        assert_eq!(find(&root, "tie").newer, None);
+        // The progress pass finishes the deferred files, then rolls the folders up as well.
+        let progress = compare_folders_with_progress(&ls, &rs, &FolderOptions::default(), &|_| {}).unwrap().root;
+        assert_eq!(find(&progress, "old").newer.as_deref(), Some("right"));
+        assert_eq!(find(&progress, "old/sub").newer.as_deref(), Some("right"));
+        assert_eq!(find(&progress, "mixed").newer.as_deref(), Some("left"));
+        assert_eq!(find(&progress, "tie").newer, None);
+    }
+
+    #[test]
     fn update_right_only_copies_newer() {
         let (_d, l, r) = fixture();
         let res = compare_folders(&l, &r, &FolderOptions { exclude: ".git/".into(), ..Default::default() }).unwrap();
@@ -1910,6 +2584,48 @@ mod tests {
     fn act(op: &str, from: Option<&Path>, to: &Path) -> Action {
         Action { op: op.into(), from: from.map(|f| f.to_string_lossy().into_owned()), to: to.to_string_lossy().into_owned(), ..Action::default() }
     }
+    #[test]
+    fn confirmed_copies_and_deletes_rewrite_a_zip() {
+        let d = tempfile::tempdir().unwrap();
+        let z = d.path().join("a.zip");
+        crate::archive::tests::write_zip(&z, &[("keep.txt", b"keep"), ("old.txt", b"old"), ("gone/", b""), ("gone/x.txt", b"x"), ("f.txt", b"was a file")]);
+        let other = d.path().join("b.zip");
+        crate::archive::tests::write_zip(&other, &[("in/b.txt", b"from b")]);
+        fs::create_dir_all(d.path().join("src/sub")).unwrap();
+        fs::write(d.path().join("src/sub/n.txt"), "nested").unwrap();
+        fs::write(d.path().join("new.txt"), "new").unwrap();
+        fs::write(d.path().join("old.txt"), "replaced").unwrap();
+        let member = |rel: &str| z.join(rel);
+        let confirmed = |a: Action| Action { archive_write: true, ..a };
+        let actions = [
+            confirmed(act("copy", Some(&d.path().join("new.txt")), &member("new.txt"))),
+            confirmed(act("copy", Some(&d.path().join("old.txt")), &member("old.txt"))),
+            confirmed(act("copy", Some(&d.path().join("src")), &member("f.txt/src"))),
+            confirmed(act("copy", Some(&other.join("in")), &member("in"))),
+            confirmed(act("delete", None, &member("gone"))),
+        ];
+        let res = execute(&actions, false, None);
+        assert!(res.iter().all(|r| r.ok), "{res:?}");
+        let a = crate::archive::Archive::open(&z).unwrap();
+        let names: Vec<_> = a.children("").unwrap().iter().map(|(n, m)| format!("{n}{}", if m.is_dir { "/" } else { "" })).collect();
+        assert_eq!(names, ["f.txt/", "in/", "keep.txt", "new.txt", "old.txt"]);
+        assert_eq!(a.read("keep.txt").unwrap(), b"keep");
+        assert_eq!(a.read("old.txt").unwrap(), b"replaced");
+        assert_eq!(a.read("f.txt/src/sub/n.txt").unwrap(), b"nested");
+        assert_eq!(a.read("in/b.txt").unwrap(), b"from b");
+        // Without confirmation the archive stays read-only, and other formats are always read-only.
+        let res = execute(&[act("delete", None, &member("keep.txt"))], false, None);
+        assert!(!res[0].ok && res[0].error.as_deref().unwrap_or_default().contains("read-only"));
+        let t = d.path().join("a.tar");
+        crate::archive::tests::write_tar(&t, crate::archive::Codec::None, &[("x.txt", b"x")]);
+        let res = execute(&[confirmed(act("delete", None, &t.join("x.txt")))], false, None);
+        assert!(!res[0].ok);
+        assert!(crate::archive::Archive::open(&z).unwrap().read("keep.txt").is_ok());
+        let info = item_info(&member("old.txt"));
+        assert_eq!((info.exists, info.size), (true, 8));
+        assert!(!item_info(&member("gone/x.txt")).exists);
+    }
+
 
     #[test]
     fn file_operations() {
@@ -2227,5 +2943,119 @@ mod tests {
         write(&p.join("src/a.txt"), "newer");
         assert!(execute(&[act("move", Some(&p.join("src/a.txt")), &p.join("dst/a.txt"))], false, Some(&spec))[0].ok);
         assert_eq!(fs::read_to_string(p.join("dst/a~.txt")).unwrap(), "new");
+    }
+
+    use crate::archive::tests::{write_tar, write_zip};
+    use crate::archive::Codec;
+
+    #[test]
+    fn tar_and_compressed_files_compare_as_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let (l, r) = (d.path().join("L"), d.path().join("R"));
+        fs::create_dir_all(&l).unwrap();
+        fs::create_dir_all(&r).unwrap();
+        write_tar(&l.join("src.tar.gz"), Codec::Gzip, &[("a.txt", b"same"), ("b.txt", b"left")]);
+        write_tar(&r.join("src.tar.gz"), Codec::Gzip, &[("a.txt", b"same"), ("b.txt", b"right"), ("c.txt", b"new")]);
+        let gz = |s: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut e, s).unwrap();
+            e.finish().unwrap()
+        };
+        fs::write(l.join("app.log.gz"), gz(b"one\n")).unwrap();
+        fs::write(r.join("app.log.gz"), gz(b"two\n")).unwrap();
+        let (ls, rs) = (l.to_string_lossy().into_owned(), r.to_string_lossy().into_owned());
+        // Tar has no stored CRCs, so CRC comparison reads the unpacked contents.
+        for criteria in ["crc", "binary", "rules"] {
+            let o = FolderOptions { criteria: criteria.into(), expand_archives: true, ..Default::default() };
+            let res = compare_folders(&ls, &rs, &o).unwrap();
+            assert_eq!(find(&res.root, "src.tar.gz/a.txt").status, Status::Same, "{criteria}");
+            assert_eq!(find(&res.root, "src.tar.gz/b.txt").status, Status::Diff, "{criteria}");
+            assert_eq!(find(&res.root, "src.tar.gz/c.txt").status, Status::Right, "{criteria}");
+            assert_eq!(find(&res.root, "app.log.gz/app.log").status, Status::Diff, "{criteria}");
+        }
+        // A tar file is a base folder too.
+        let base = compare_folders(&l.join("src.tar.gz").to_string_lossy(), &r.join("src.tar.gz").to_string_lossy(), &FolderOptions::default()).unwrap();
+        assert_eq!(base.root.children.len(), 3);
+        let out = d.path().join("out");
+        assert!(execute(&[act("copy", Some(&r.join("src.tar.gz")), &out)], false, None)[0].ok);
+        assert!(out.is_file(), "an archive file itself copies as a file");
+        assert!(execute(&[act("copy", Some(&r.join("src.tar.gz/c.txt")), &d.path().join("c.txt"))], false, None)[0].ok);
+        assert_eq!(fs::read_to_string(d.path().join("c.txt")).unwrap(), "new");
+    }
+
+    #[test]
+    fn archive_files_compare_as_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let zip = d.path().join("a.zip");
+        write_zip(&zip, &[("same.txt", b"same"), ("sub/changed.txt", b"left"), ("sub/only-in-zip.txt", b"z")]);
+        let dir = d.path().join("R");
+        write(&dir.join("same.txt"), "same");
+        write(&dir.join("sub/changed.txt"), "right");
+        let (zs, ds) = (zip.to_string_lossy().into_owned(), dir.to_string_lossy().into_owned());
+        let o = FolderOptions { criteria: "binary".into(), ..Default::default() };
+        let r = compare_folders(&zs, &ds, &o).unwrap();
+        assert_eq!(find(&r.root, "same.txt").status, Status::Same);
+        assert_eq!(find(&r.root, "sub/changed.txt").status, Status::Diff);
+        assert_eq!(find(&r.root, "sub/only-in-zip.txt").status, Status::Left);
+        assert_eq!(r.summary.left_only, 1);
+        // A folder inside an archive is a base folder too, with `/` or `\` separators.
+        let sub = compare_folders(&format!("{zs}/sub"), &dir.join("sub").to_string_lossy(), &o).unwrap();
+        assert_eq!(sub.root.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["changed.txt", "only-in-zip.txt"]);
+        assert!(compare_folders(&format!("{zs}\\sub"), &ds, &o).is_ok());
+        assert!(compare_folders(&format!("{zs}/same.txt"), &ds, &o).is_err());
+        // Zips store CRCs, so CRC comparison needs no unpacking; rules-based compares the text.
+        let crc = compare_folders(&zs, &ds, &FolderOptions { criteria: "crc".into(), ..Default::default() }).unwrap();
+        assert_eq!(find(&crc.root, "sub/changed.txt").content, Some(Content::DifferentBinary));
+        let rules = compare_folders(&zs, &ds, &FolderOptions { criteria: "rules".into(), ..Default::default() }).unwrap();
+        assert_eq!(find(&rules.root, "same.txt").content, Some(Content::SameBinary));
+    }
+
+    #[test]
+    fn expand_archives_shows_archives_inside_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let (l, r) = (d.path().join("L"), d.path().join("R"));
+        fs::create_dir_all(&l).unwrap();
+        fs::create_dir_all(&r).unwrap();
+        write_zip(&l.join("app.jar"), &[("A.class", b"one"), ("META-INF/MANIFEST.MF", b"m")]);
+        write_zip(&r.join("app.jar"), &[("A.class", b"two"), ("META-INF/MANIFEST.MF", b"m")]);
+        write_zip(&l.join("lib.zip"), &[("x.txt", b"x")]);
+        let (ls, rs) = (l.to_string_lossy().into_owned(), r.to_string_lossy().into_owned());
+        let plain = compare_folders(&ls, &rs, &FolderOptions { criteria: "binary".into(), ..Default::default() }).unwrap();
+        let jar = find(&plain.root, "app.jar");
+        assert!(!jar.dir && jar.children.is_empty());
+        let o = FolderOptions { criteria: "binary".into(), expand_archives: true, ..Default::default() };
+        let expanded = compare_folders(&ls, &rs, &o).unwrap();
+        let jar = find(&expanded.root, "app.jar");
+        assert!(jar.dir);
+        assert_eq!(jar.status, Status::Diff);
+        assert_eq!(find(&expanded.root, "app.jar/A.class").status, Status::Diff);
+        assert_eq!(find(&expanded.root, "app.jar/META-INF/MANIFEST.MF").status, Status::Same);
+        assert_eq!(find(&expanded.root, "lib.zip/x.txt").status, Status::Left);
+        // Refreshing one item inside an expanded archive finds it again.
+        let item = compare_item(&ls, &rs, "app.jar/A.class", &o).unwrap();
+        assert_eq!(item.status, Status::Diff);
+    }
+
+    #[test]
+    fn archives_are_read_only_but_files_copy_out() {
+        let d = tempfile::tempdir().unwrap();
+        let zip = d.path().join("a.zip");
+        write_zip(&zip, &[("dir/f.txt", b"inside")]);
+        let member = zip.join("dir/f.txt");
+        let out = d.path().join("out/f.txt");
+        let res = execute(&[act("copy", Some(&member), &out)], false, None);
+        assert!(res[0].ok, "{:?}", res[0].error);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "inside");
+        for a in [act("copy", Some(&out), &zip.join("dir/new.txt")), act("delete", None, &member), act("move", Some(&member), &d.path().join("m.txt"))] {
+            let res = execute(&[a], false, None);
+            assert!(!res[0].ok);
+            assert!(res[0].error.as_deref().unwrap_or_default().contains("read-only"), "{:?}", res[0].error);
+        }
+        assert_eq!(crate::archive::cached(&zip).unwrap().read("dir/f.txt").unwrap(), b"inside");
+        // A folder copies out into an existing folder without replacing what is already there.
+        write(&d.path().join("out2/dir/keep.txt"), "keep");
+        assert!(execute(&[act("copy", Some(&zip.join("dir")), &d.path().join("out2/dir"))], false, None)[0].ok);
+        assert_eq!(fs::read_to_string(d.path().join("out2/dir/f.txt")).unwrap(), "inside");
+        assert!(d.path().join("out2/dir/keep.txt").exists());
     }
 }

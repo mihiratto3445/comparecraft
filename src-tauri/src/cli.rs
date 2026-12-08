@@ -4,7 +4,7 @@
 
 use crate::diff::Rules;
 use crate::fileio::{self, detect_kind};
-use crate::merge::{merge3, render};
+use crate::merge::{favor, merge3, render};
 use crate::quick::{self, QcMode};
 use crate::snapshot;
 use serde::Serialize;
@@ -24,6 +24,8 @@ pub struct LaunchSpec {
     pub output: Option<String>,
     pub save_target: Option<String>,
     pub no_backups: bool,
+    /// "left" or "right": conflicts start resolved in favour of that side (-favorleft / -favorright).
+    pub favor: Option<String>,
     pub session: Option<String>,
     pub message: Option<String>,
 }
@@ -37,6 +39,8 @@ pub struct Args {
     pub force: bool,
     pub ignore_unimportant: bool,
     pub review_conflicts: bool,
+    /// "left" or "right" from -favorleft / -favorright.
+    pub favor: Option<String>,
     pub merge_output: Option<String>,
     pub center: Option<String>,
     pub titles: [Option<String>; 4],
@@ -88,6 +92,11 @@ Positional arguments:
   @<script> [params]  run a script without the GUI; params are %1..%9 in the
                       script (add -silent to suppress console output)
 
+Any file or folder can be a remote one on an SFTP server:
+  sftp://user:password@host:port/path   (user, password, port optional;
+                      user and password URL-escaped, e.g. @ as %40;
+                      ~/path is relative to the home folder)
+
 Options (prefix with '-' ; on Windows '/' is also accepted):
   -h, -?, -help                 show this help
   -qc[=size|crc|binary]         quick compare of two files, exit code only
@@ -98,6 +107,7 @@ Options (prefix with '-' ; on Windows '/' is also accepted):
   -force                        with -automerge, write conflicts with markers
   -iu, -ignoreunimportant       with -automerge, ignore whitespace-only conflicts
   -reviewconflicts              with -automerge, open the merge view on conflicts
+  -favorleft, -favorright       resolve merge conflicts in favour of that side
   -mergeoutput=<file>           merge output file
   -center=<file>                merge center (ancestor) file
   -title1..4=<t>, -lefttitle=, -righttitle=, -centertitle=, -outputtitle=
@@ -227,7 +237,9 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
             "cc-merge" => a.context_merge = true,
             "cc-install-shell" => a.context_install_shell = true,
             "cc-refresh-shell" => a.context_refresh_shell = true,
-            "closescript" | "favorleft" | "favorright" => {}
+            "favorleft" => a.favor = Some("left".into()),
+            "favorright" => a.favor = Some("right".into()),
+            "closescript" => {}
             n => {
                 if let Some(rest) = n.strip_prefix("title").or_else(|| n.strip_suffix("title")) {
                     let i = side(rest).ok_or_else(|| format!("unknown switch -{n}"))?;
@@ -245,6 +257,10 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
 }
 
 fn absolutize(p: &str, cwd: &Path) -> String {
+    // An sftp:// URL stays a URL; its password is kept in memory, not in the launch request.
+    if crate::remote::is_remote(p) {
+        return crate::remote::sanitize(p);
+    }
     let pb = PathBuf::from(p);
     let abs = if pb.is_absolute() { pb } else { cwd.join(pb) };
     std::fs::canonicalize(&abs)
@@ -264,10 +280,13 @@ pub fn stdin_to_temp() -> Result<String, String> {
     Ok(p.to_string_lossy().into_owned())
 }
 
-/// A folder, or a snapshot file standing in for one.
+/// A folder, or a snapshot file, archive file or folder inside an archive standing in for one.
 fn folderish(p: &str) -> bool {
-    let p = Path::new(p);
-    p.is_dir() || snapshot::is_snapshot(p)
+    if crate::remote::is_remote(p) {
+        return crate::remote::is_dir(p);
+    }
+    let path = Path::new(p);
+    path.is_dir() || snapshot::is_snapshot(path) || crate::archive::split(p).is_some_and(|(file, rel)| crate::archive::cached(&file).is_ok_and(|a| a.is_dir(&rel)))
 }
 
 fn viewer_kind(fv: &str) -> Option<&'static str> {
@@ -521,6 +540,12 @@ pub fn resolve(a: &Args, cwd: &Path) -> Outcome {
             eprintln!("comparecraft: -qc requires exactly two files");
             return Outcome::Exit(quick::UNKNOWN_ERROR);
         }
+        // A rules-based quick compare of an External file format runs the format's own command.
+        if matches!(mode, quick::QcMode::Rules) {
+            if let Some(code) = crate::formats::external_quick(&crate::formats::all(), &paths[0], &paths[1]) {
+                return Outcome::Exit(code);
+            }
+        }
         return Outcome::Exit(quick::quick_compare(
             Path::new(&paths[0]),
             Path::new(&paths[1]),
@@ -556,7 +581,7 @@ pub fn resolve(a: &Args, cwd: &Path) -> Outcome {
     } else {
         match paths.len() {
             0 => "home".into(),
-            1 if Path::new(&paths[0]).is_dir() => "folder".into(),
+            1 if crate::fileio::is_dir(&paths[0]) => "folder".into(),
             1 => detect_kind(&paths[0]),
             2 if folderish(&paths[0]) || folderish(&paths[1]) => {
                 if a.sync {
@@ -567,7 +592,7 @@ pub fn resolve(a: &Args, cwd: &Path) -> Outcome {
             }
             2 => {
                 let k = detect_kind(&paths[0]);
-                if Path::new(&paths[0]).exists() {
+                if crate::fileio::exists(&paths[0]) {
                     k
                 } else {
                     detect_kind(&paths[1])
@@ -596,6 +621,7 @@ pub fn resolve(a: &Args, cwd: &Path) -> Outcome {
         output,
         save_target: a.save_target.as_ref().map(|s| absolutize(s, cwd)),
         no_backups: a.no_backups,
+        favor: a.favor.clone(),
         session: None,
         message: None,
     })
@@ -680,7 +706,10 @@ fn automerge(
             ..Rules::default()
         }
     };
-    let m = merge3(&cf.lines, &lf.lines, &rf.lines, &rules);
+    let mut m = merge3(&cf.lines, &lf.lines, &rf.lines, &rules);
+    if let Some(side) = &a.favor {
+        favor(&mut m, side == "left");
+    }
     if m.conflicts > 0 && !a.force {
         return Ok(quick::CONFLICTS_NOT_WRITTEN);
     }
@@ -701,6 +730,13 @@ fn automerge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sftp_urls_stay_urls_without_their_password() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(absolutize("sftp://me:p%40ss@cli-test.invalid:2222/a.txt", d.path()), "sftp://me@cli-test.invalid:2222/a.txt");
+        assert_eq!(absolutize("SFTP://h/~/x", d.path()), "sftp://h/~/x");
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -779,6 +815,21 @@ mod tests {
             merged.contains("<<<<<<< left\n") && merged.contains(">>>>>>> right2\n"),
             "{merged}"
         );
+        // -favorleft / -favorright resolve the conflict, so the merge is written and exits 0.
+        match go(&["-automerge", "-favorright", "left", "right2", "base", "out3"]) {
+            Outcome::Exit(c) => assert_eq!(c, 0),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(p("out3")).unwrap(), "Z\nb\nc\n");
+        match go(&["-automerge", "-favorleft", "left", "right2", "base", "out4"]) {
+            Outcome::Exit(c) => assert_eq!(c, 0),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(p("out4")).unwrap(), "A\nb\nc\n");
+        match go(&["-favorleft", "left", "right2", "base"]) {
+            Outcome::Gui(spec) => assert_eq!(spec.favor.as_deref(), Some("left")),
+            o => panic!("{o:?}"),
+        }
         match go(&["-qc=binary", "left", "left"]) {
             Outcome::Exit(c) => assert_eq!(c, 1),
             o => panic!("{o:?}"),

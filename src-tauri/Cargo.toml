@@ -1,15 +1,17 @@
 [package]
 name = "comparecraft"
-version = "0.1.0"
+version = "1.0.0"
 description = "CompareCraft - compare, merge and synchronize files and folders"
 authors = ["CompareCraft contributors"]
 edition = "2021"
 license = "MIT"
 default-run = "comparecraft"
 
+# rlib only: the staticlib/cdylib outputs (Tauri's mobile template) were unused, and each
+# one re-ran the whole optimization + link over every dependency in release builds.
 [lib]
 name = "comparecraft_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "comparecraft"
@@ -50,11 +52,42 @@ chrono = "0.4.45"
 unicode-normalization = "0.1"
 font-kit = "0.14"
 ignore = "0.4.35"
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate64"] }
+tar = { version = "0.4", default-features = false }
+bzip2 = "0.6"
+flate2 = "1"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
+rars = { version = "0.13", default-features = false }
+ruzstd = "0.9"
+calamine = { version = "0.39.0", default-features = false, features = ["dates"] }
+# SFTP remote files and folders (remote.rs). Windows uses WinCNG, Linux the system OpenSSL.
+ssh2 = "0.9"
+
+# macOS has no OpenSSL to link against, so libssh2 builds its own.
+[target.'cfg(target_os = "macos")'.dependencies]
+ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 
 [dev-dependencies]
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd", "compress"] }
+rars = { version = "0.13", default-features = false, features = ["write"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
 tempfile = "3"
 
+# Local release builds (`npm run app:build`, `app:build:bin`) skip LTO and use parallel
+# codegen: rebuilding after an edit takes ~1 min instead of ~5. Published installers still get fat LTO
+# with one codegen unit: the release CI job and the Arch PKGBUILD set
+# CARGO_PROFILE_RELEASE_LTO=fat and CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1.
 [profile.release]
-lto = true
-codegen-units = 1
+lto = false
+codegen-units = 16
 strip = true
+
+# Dev builds keep line tables for backtraces but skip full debug info, shrinking the
+# binary several-fold so `tauri dev` links and starts much faster.
+[profile.dev]
+debug = "line-tables-only"
+
+# Dependencies run at near-release speed even in dev builds (diff, scans, image decoding).
+[profile.dev.package."*"]
+opt-level = 2

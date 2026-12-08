@@ -1,6 +1,6 @@
 import { batch, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { api, errText, fmtSize, type PixMode, type PixOptions, type PixResult } from "../api";
-import { Btn, PathBar } from "../components/common";
+import { Btn, PathBar, usePaneFocus } from "../components/common";
 import { displayKeys, registerCommands } from "../commands";
 import { showContextMenu } from "../components/ContextMenu";
 import { externalCommands } from "../components/external";
@@ -97,6 +97,9 @@ export default function PictureCompare(props: { tab: Tab; active: boolean }) {
   const [zoom, setZoom] = createSignal(1);
   const [fit, setFit] = createSignal(false);
   const [side, setSide] = createSignal<0 | 1>(0);
+  const paneFocus = usePaneFocus<0 | 1 | "diff">(0, (s) => {
+    if (s !== "diff") setSide(s);
+  });
   const [hover, setHover] = createSignal<{ x: number; y: number } | null>(null);
   const [pixels, setPixels] = createSignal<(ImageData | null)[]>([null, null]);
 
@@ -282,7 +285,8 @@ export default function PictureCompare(props: { tab: Tab; active: boolean }) {
   ]);
 
   const onContext = (e: MouseEvent, s: 0 | 1 | null) => {
-    if (s !== null) setSide(s);
+    if (s !== null) paneFocus.focus(s, panes[s]);
+    else paneFocus.focus("diff", panes[2]);
     const xform = s === null ? [] : ["rotate-cw", "rotate-ccw", "flip-h", "flip-v", "-"];
     const external = s === null ? [] : ["-", "open-default", "reveal"];
     showContextMenu(e, tab().id, [
@@ -360,8 +364,8 @@ export default function PictureCompare(props: { tab: Tab; active: boolean }) {
       class="pic-pane checker"
       classList={{ focused: side() === i }}
       ref={(el) => (panes[i] = el)}
+      {...paneFocus.paneProps(i)}
       onScroll={(e) => sync(e.currentTarget)}
-      onMouseDown={() => setSide(i)}
       onContextMenu={(e) => onContext(e, i)}
     >
       <Show when={errors()[i]}>
@@ -435,33 +439,33 @@ export default function PictureCompare(props: { tab: Tab; active: boolean }) {
       <div class="toolbar">
         <SessionButtons tab={tab()} />
         <div class="seg">
-          <Btn title="Tolerance mode" kbd={displayKeys("Ctrl+1")} active={opts().mode === "tolerance"} onClick={() => setOpts({ mode: "tolerance" })}>
+          <Btn icon="tolerance" title="Tolerance mode" kbd={displayKeys("Ctrl+1")} active={opts().mode === "tolerance"} onClick={() => setOpts({ mode: "tolerance" })}>
             Tolerance
           </Btn>
-          <Btn title="Mismatch range mode" kbd={displayKeys("Ctrl+2")} active={opts().mode === "range"} onClick={() => setOpts({ mode: "range" })}>
+          <Btn icon="range" title="Mismatch range mode" kbd={displayKeys("Ctrl+2")} active={opts().mode === "range"} onClick={() => setOpts({ mode: "range" })}>
             Range
           </Btn>
-          <Btn title="Blend mode" kbd={displayKeys("Ctrl+3")} active={opts().mode === "blend"} onClick={() => setOpts({ mode: "blend" })}>
+          <Btn icon="blend" title="Blend mode" kbd={displayKeys("Ctrl+3")} active={opts().mode === "blend"} onClick={() => setOpts({ mode: "blend" })}>
             Blend
           </Btn>
         </div>
         <span class="sep" />
-        <Btn title={`Rotate ${sideName()} picture clockwise`} onClick={() => turn(1)}>⟳ CW</Btn>
-        <Btn title={`Rotate ${sideName()} picture counterclockwise`} onClick={() => turn(3)}>⟲ CCW</Btn>
-        <Btn title={`Flip ${sideName()} picture horizontally`} onClick={() => flip(false)}>⇋ Horz</Btn>
-        <Btn title={`Flip ${sideName()} picture vertically`} onClick={() => flip(true)}>⇵ Vert</Btn>
-        <Btn title="Scale the smaller picture to match the bigger one" active={opts().autoScale} onClick={() => setOpts({ autoScale: !opts().autoScale })}>
-          ⤢ Bigger
+        <Btn icon="rotateCw" title={`Rotate ${sideName()} picture clockwise`} onClick={() => turn(1)}>Rotate CW</Btn>
+        <Btn icon="rotateCcw" title={`Rotate ${sideName()} picture counterclockwise`} onClick={() => turn(3)}>Rotate CCW</Btn>
+        <Btn icon="flipH" title={`Flip ${sideName()} picture horizontally`} onClick={() => flip(false)}>Flip Horz</Btn>
+        <Btn icon="flipV" title={`Flip ${sideName()} picture vertically`} onClick={() => flip(true)}>Flip Vert</Btn>
+        <Btn icon="autoScale" title="Scale the smaller picture to match the bigger one" active={opts().autoScale} onClick={() => setOpts({ autoScale: !opts().autoScale })}>
+          Scale Up
         </Btn>
         <span class="sep" />
-        <Btn title="Zoom out" kbd={displayKeys("Ctrl+Minus")} onClick={zoomOut}>−</Btn>
+        <Btn icon="zoomOut" title="Zoom out" kbd={displayKeys("Ctrl+Minus")} onClick={zoomOut}>Zoom Out</Btn>
         <span class="tb-label">{Math.round(z() * 100)}%</span>
-        <Btn title="Zoom in" kbd={displayKeys("Ctrl+Plus")} onClick={zoomIn}>+</Btn>
-        <Btn title="Actual size" kbd={displayKeys("Ctrl+0")} onClick={() => setZ(1)}>1:1</Btn>
-        <Btn title="Fit to window" active={fit()} onClick={() => setFit(!fit())}>Fit</Btn>
+        <Btn icon="zoomIn" title="Zoom in" kbd={displayKeys("Ctrl+Plus")} onClick={zoomIn}>Zoom In</Btn>
+        <Btn icon="actualSize" title="Actual size" kbd={displayKeys("Ctrl+0")} onClick={() => setZ(1)}>1:1</Btn>
+        <Btn icon="fit" title="Fit to window" active={fit()} onClick={() => setFit(!fit())}>Fit</Btn>
         <span class="sep" />
-        <Btn title="Swap sides" onClick={swap}>⇄ Swap</Btn>
-        <Btn title="Reload files" kbd="F5" onClick={load}>⟳ Reload</Btn>
+        <Btn icon="swap" title="Swap sides" onClick={swap}>Swap</Btn>
+        <Btn icon="refresh" title="Reload files" kbd="F5" onClick={load}>Reload</Btn>
       </div>
       <div class="paths two">
         <PathBar side={0} value={paths()[0]} title={tab().titles?.[0]} onCommit={(p) => setPath(0, p)} info={info(0)} />
@@ -479,6 +483,7 @@ export default function PictureCompare(props: { tab: Tab; active: boolean }) {
               panes[2] = el;
               diffPane = el;
             }}
+            {...paneFocus.paneProps("diff")}
             onScroll={(e) => sync(e.currentTarget)}
             onContextMenu={(e) => onContext(e, null)}
           >

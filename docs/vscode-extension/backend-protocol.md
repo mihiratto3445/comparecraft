@@ -92,7 +92,7 @@ JSON-RPC 2.0. Requests carry `id` (number or string), `method`, and optional
          "criteria", "timeToleranceSecs", "include", "exclude", "includeFolders",
          "otherFilters", "excludeHidden", "flatten", "ignoreDst", "ignoreTz",
          "ignoreCaseNames", "followSymlinks", "dotNamesFirst", "align",
-         "respectGitignore", "detectMoves"
+         "useGitignore", "detectMoves", "expandArchives"
        ]
      },
      "limits": { "maxMessageBytes": 67108864, "maxConcurrentRequests": 4, "maxQueuedRequests": 64, "maxLinesPerSide": 2000000 }
@@ -108,8 +108,8 @@ JSON-RPC 2.0. Requests carry `id` (number or string), `method`, and optional
    new protocol version. `capabilities.folderOptions` lists the folder
    `options` fields the server accepts; new optional fields may be added within
    protocol 1, so clients leave out fields that aren't listed. Helpers from
-   v0.5.0 and earlier don't send `folderOptions`; they accept every field
-   listed above except `respectGitignore` and `detectMoves`.
+   v0.1.2 and earlier don't send `folderOptions`; they accept every field
+   listed above except `useGitignore` and `detectMoves`.
 3. `shutdown` (request): returns `null` once it has stopped accepting new
    work; later requests get `-32600`.
 4. `exit` (notification): the process exits with code 0 after `shutdown`,
@@ -150,15 +150,25 @@ document APIs (decision for T010).
 |---|---|---|
 | `path.info` | `{ path }` (absolute) | `{ path, exists, isDir, size, modified, kind }` |
 | `text.load` | `{ path }` (absolute file) | `{ path, lines, encoding, bom, eol, finalNewline, size, modified, binary, readOnly }` using the desktop's decoding (BOM, UTF-16, legacy encodings) |
+| `text.loadAs` | `{ path, encoding }` (absolute file; `encoding` is an encoding label such as `UTF-8`, `UTF-16LE`, `windows-1251`, `Shift_JIS`, or `""` to detect) | same as `text.load`, decoded with that encoding |
 | `text.diff` | `{ left: string[], right: string[], rules? }` | desktop `DiffResult`: `{ rows, hunks, important, unimportant, sameLines, identical }` |
 | `text.merge` | `{ base, left, right: string[], rules? }` | desktop `MergeResult`: `{ chunks, conflicts, changes }` |
 | `hex.align` | `{ left, right, align? }` (absolute files; `align` is `none`, `fast` or `complete`, default `complete`) | desktop `HexAlignment` (byte alignment rows and sizes) |
 | `table.compare` | `{ left, right, options? }` (absolute files; desktop `TableOptions`) | desktop `TableResult` |
+| `table.compareData` | `{ left: string[][], right: string[][], options? }` (each side's rows as read, header row included) | desktop `TableResult` for the given rows (no sheets) |
 | `pix.compare` | `{ left, right, options?, leftData?, rightData? }` (absolute files; `*Data` is an already decoded image as base64 or a data URL) | desktop `PixResult` with a PNG difference image as a data URL |
 | `pix.image` | `{ path }` (absolute file) | PNG data URL of the decoded picture (for formats the webview can't show) |
 | `folder.compare` | `{ left, right, options? }` (absolute existing directories) | desktop `FolderResult`: `{ root: Node, summary: { files, same, similar, diff, leftOnly, rightOnly, errors } }` |
 | `folder.compareItems` | `{ left, right, rels, options? }` (absolute existing directories; `rels` is an array of safe relative item paths) | `Array<Node | null>` with `null` for each item no longer present or filtered out; results retain the input order |
 | `file.quickCompare` | `{ left, right, mode }` (absolute existing files; `mode` is `rules`, `size`, `crc` or `binary`) | Integer verdict from the desktop quick engine |
+
+`text.loadAs` and `table.compareData` were added within protocol 1; check `capabilities.methods` before
+calling them. `rules` may also carry the file-format fields `grammar`, `unimportantItems`, `linesIndependent`
+and `columnBased`, and `TableOptions` the format, sheet, column and row fields (all optional). Rows of a
+`DiffResult` may carry `p: true` (unimportant only because of a replacement). `TableResult` adds `leftCols`,
+`rightCols`, `leftHeader`, `rightHeader`, `sheets`, `sheet`, `leftRaw`, `rightRaw` and `editable`. Spreadsheet
+(`xlsx`, `xlsm`, `xls`, `xlsb`, `ods`) and HTML files are read as tables. File format conversions and external
+tools never run in the backend.
 
 `FolderResult` and each non-null folder item use the shared desktop shapes.
 `Node` contains `name`, `rel`, `dir`, and `status`, with optional `children`,
@@ -172,8 +182,10 @@ object. Its optional fields are `criteria` (`timesize`, `size`, `binary`,
 `crc` or `rules`), `timeToleranceSecs`, `include`, `exclude`, `includeFolders`,
 `otherFilters`, `excludeHidden`, `flatten`, `ignoreDst`, `ignoreTz`,
 `ignoreCaseNames`, `followSymlinks`, `dotNamesFirst`, `align`,
-`respectGitignore` and `detectMoves` (both default `false`; see
-`capabilities.folderOptions`).
+`useGitignore`, `detectMoves` and `expandArchives` (all default `false`; see
+`capabilities.folderOptions`). `expandArchives` lists zip, jar, war and ear
+files as folders of their contents (read-only); `left` and `right` may also
+name an archive file or a folder inside one (`/path/a.zip/dir`).
 `dotNamesFirst` defaults to `true`: folders sort before files, with dot-prefixed
 names first within each group. Set it to `false` for alphabetical sorting within
 each group; item comparisons still retain the requested item order.

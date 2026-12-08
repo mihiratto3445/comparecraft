@@ -5,3 +5,6 @@ export function releaseConfig(version: Pick<ReleaseVersion, "version" | "numeric
 export function pkgver(describe: string): string;
 export function appVersion(env?: Record<string, string | undefined>): string;
 export const RELEASE_CONFIG: string;
+export function readVersion(root?: string): string;
+export function verifyVersions(opts?: { root?: string; tag?: string }): { version: string; problems: string[] };
+export function setVersion(version?: string, opts?: { root?: string; tag?: string }): string[];

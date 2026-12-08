@@ -237,28 +237,7 @@ export function SnapshotDialog(props: { left?: string; right?: string; options?:
   );
 }
 
-const FORMATS: [string, string, string][] = [
-  ["Picture", "*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.ico;*.svg;*.avif;*.tif;*.tiff;*.tga;*.pnm;*.pbm;*.pgm;*.ppm;*.qoi", "Picture Compare"],
-  ["Table", "*.csv;*.tsv;*.tab", "Table Compare"],
-  ["Binary", "(content contains NUL or control bytes)", "Hex Compare"],
-  ["Text", "* (everything else)", "Text Compare"],
-];
-
-export function FileFormatsDialog(props: { onClose: () => void }) {
-  return (
-    <Modal title="File Formats" onClose={props.onClose} wide>
-      <p class="muted">File formats decide which view opens a file and are checked in this order.</p>
-      <table class="opt-table">
-        <thead><tr><th>Format</th><th>Masks</th><th>View</th></tr></thead>
-        <tbody>
-          <For each={FORMATS}>{([n, m, v]) => <tr><td>{n}</td><td><code>{m}</code></td><td>{v}</td></tr>}</For>
-        </tbody>
-      </table>
-      <p class="muted small">Text comparison rules (whitespace, case, regular-expression grammar) are set per view with Session › Session Settings or the Rules button.</p>
-      <div class="modal-foot"><span class="spacer" /><button onClick={props.onClose}>Close</button></div>
-    </Modal>
-  );
-}
+export { FileFormatsDialog } from "./FileFormatsDialog";
 
 /** Named snapshots of all options that can be switched between. */
 export function ProfilesDialog(props: { onClose: () => void; onDone: (msg: string) => void }) {

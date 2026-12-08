@@ -66,6 +66,41 @@ export async function saveSession(tab: Tab, notify?: (m: string) => void): Promi
 }
 
 /**
+ * Opens the next (or previous) differing file of the folder view that opened this file view,
+ * in place of this view. Returns a message when there is none.
+ */
+export async function stepDiffFile(tab: Tab, dir: 1 | -1, dirty?: () => boolean): Promise<string> {
+  const nav = tab.fileNav;
+  if (!nav) return "This comparison was not opened from a folder comparison.";
+  const target = nav.step(dir, tab.paths);
+  if (!target) return dir === 1 ? "No more differing files below." : "No more differing files above.";
+  if (dirty?.() && !(await ask("Discard the unsaved changes in this comparison?", { title: "Next Difference Files", kind: "warning" }))) return "";
+  const kind = target.kind ?? (await kindOf(target.paths));
+  replaceTab(tab.id, { kind, paths: [...target.paths], options: target.options ?? {}, fileNav: nav, onComparison: target.onComparison });
+  return "";
+}
+
+/** Viewer for a pair of files, as Open would pick it. */
+async function kindOf(paths: readonly string[]): Promise<Tab["kind"]> {
+  const first = await api.pathInfo(paths.find(Boolean) ?? "");
+  const viewers: readonly string[] = ["text", "hex", "table", "picture"];
+  return (viewers.includes(first.kind) ? first.kind : "text") as Tab["kind"];
+}
+
+/** Search › Next/Previous Difference Files, for file views opened from a folder comparison. */
+function diffFileCommands(o: SessionMenuOptions): Command[] {
+  const run = (dir: 1 | -1) => async () => {
+    const msg = await stepDiffFile(o.tab(), dir, o.dirty);
+    if (msg) o.notify?.(msg);
+  };
+  const shown = () => !!o.tab().fileNav;
+  return [
+    { id: "next-diff-files", menu: "Search", group: "files", label: "Next Difference Files", keys: "Shift+Ctrl+N", visible: shown, run: run(1) },
+    { id: "prev-diff-files", menu: "Search", group: "files", label: "Previous Difference Files", keys: "Shift+Ctrl+P", visible: shown, run: run(-1) },
+  ];
+}
+
+/**
  * The Session menu commands every comparison shares: Save Session [As], Locked, Clear Session,
  * "<View> Report…", "<View> Info" and Compare Parent Folders.
  */
@@ -95,6 +130,7 @@ export function sessionCommands(o: SessionMenuOptions): Command[] {
       },
     },
   ];
+  cmds.push(...diffFileCommands(o));
   const r = o.report;
   if (r && !(folderComparisonOnly() && t().kind === "folder"))
     cmds.push({

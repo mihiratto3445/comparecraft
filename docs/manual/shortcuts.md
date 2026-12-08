@@ -9,7 +9,7 @@ On macOS, `Ctrl` in this list means the Command key (⌘), and the menus show sh
 
 You can change any shortcut on the [Toolbars, Shortcuts page of the Options](options.md#toolbars-shortcuts).
 
-In the VS Code extension, a focused CompareCraft tab handles the shortcuts of its view before VS Code does: for example `Ctrl+R` copies to the right rather than opening a recent folder, and `F5` refreshes rather than starting debugging. Keys the view doesn't use still reach VS Code, and `Shift+Ctrl+P` always opens the Command Palette (in Text Compare it isn't an alternative shortcut for **Previous Difference** there). The extension uses the default shortcuts.
+In the VS Code extension, a focused CompareCraft tab handles the shortcuts of its view before VS Code does: for example `Ctrl+R` copies to the right rather than opening a recent folder, and `F5` refreshes rather than starting debugging. Keys the view doesn't use still reach VS Code, and `Shift+Ctrl+P` always opens the Command Palette (in file views it isn't **Previous Difference Files** there). The extension uses the default shortcuts.
 
 ## All views
 
@@ -24,6 +24,7 @@ In the VS Code extension, a focused CompareCraft tab handles the shortcuts of it
 | Session > Clear Session | `Shift+Ctrl+C` |
 | Session > *(view name)* Info, for example Folder Compare Info | `Ctrl+I` |
 | Session > Close Tab | `Ctrl+W` |
+| Close the current view and return to the view that opened it ([option](options.md)) | `Esc` |
 | Session > Exit | `Ctrl+Q` |
 | Tools > Options… (macOS only) | `Ctrl+,` |
 | Help > CompareCraft Help | `F1` |
@@ -146,8 +147,13 @@ In the VS Code extension, a focused CompareCraft tab handles the shortcuts of it
 
 | Command | Shortcut |
 | --- | --- |
-| Next Difference Section | `Ctrl+N` or `Shift+Ctrl+N` |
-| Previous Difference Section | `Ctrl+P` or `Shift+Ctrl+P` |
+| Next Difference Section | `Ctrl+N` |
+| Previous Difference Section | `Ctrl+P` |
+| Next Difference Files / Previous Difference Files (opened from a folder view) | `Shift+Ctrl+N` / `Shift+Ctrl+P` |
+| Next Edit / Previous Edit | `Alt+Shift+Down` / `Alt+Shift+Up` |
+| Toggle Bookmark | `Ctrl+F2` |
+| Next Bookmark / Previous Bookmark | `Alt+PgDn` / `Alt+PgUp` |
+| Clear Bookmarks | `Shift+Ctrl+F2` |
 | Next Existing Line | `Alt+Down` |
 | Previous Existing Line | `Alt+Up` |
 | Go Left | `Alt+Left` |
@@ -156,6 +162,7 @@ In the VS Code extension, a focused CompareCraft tab handles the shortcuts of it
 | Find… | `Ctrl+F` |
 | Find Next | `F3` |
 | Find Previous | `Shift+F3` |
+| Replace… | `Ctrl+H` |
 | Line Up / Line Down | `Up` / `Down` |
 | Extend Selection Up / Down | `Shift+Up` / `Shift+Down` |
 
@@ -185,6 +192,9 @@ In the find bar, `Enter` finds the next match, `Shift+Enter` finds the previous 
 | Previous Difference Section | `Ctrl+P` |
 | Next Conflict Section | `Alt+N` |
 | Previous Conflict Section | `Alt+P` |
+| Next Difference Files / Previous Difference Files (opened from a folder merge) | `Shift+Ctrl+N` / `Shift+Ctrl+P` |
+| Find in Output… / Replace in Output… | `Ctrl+F` / `Ctrl+H` |
+| Find Next / Find Previous | `F3` / `Shift+F3` |
 | Word Wrap | `Alt+Z` |
 
 ## Folder Merge
@@ -208,10 +218,22 @@ In the find bar, `Enter` finds the next match, `Shift+Enter` finds the previous 
 | --- | --- |
 | Save Session | `Shift+Ctrl+S` |
 | Reload | `F5` |
+| Save / Save As… | `Ctrl+S` / `F12` |
+| Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Shift+Ctrl+Z` |
 | Copy | `Ctrl+C` or `Ctrl+Insert` |
+| Modify Cell | `F2` |
+| Copy Cell / Copy Row to Other Side | `Ctrl+R` / `Shift+Ctrl+R` |
+| Insert Row / Insert Row Above | `Ctrl+Enter` / `Shift+Ctrl+Enter` |
+| Delete Row | `Del` |
 | Next Difference | `Ctrl+N` or `Alt+Down` |
 | Previous Difference | `Ctrl+P` or `Alt+Up` |
+| Next / Previous Difference Cell | `Alt+Right` / `Alt+Left` |
+| Next / Previous Difference Sheet | `Ctrl+PgDn` / `Ctrl+PgUp` |
+| Find… / Replace… | `Ctrl+F` / `Ctrl+H` |
+| Find Next / Find Previous | `F3` / `Shift+F3` |
+| Go To… | `Ctrl+G` |
 | Row Up / Row Down | `Up` / `Down` |
+| Cell Left / Cell Right | `Left` / `Right` |
 | Extend Selection Up / Down | `Shift+Up` / `Shift+Down` |
 
 ## Hex Compare
@@ -220,8 +242,21 @@ In the find bar, `Enter` finds the next match, `Shift+Enter` finds the previous 
 | --- | --- |
 | Reload | `F5` |
 | Recompare | `Ctrl+F5` |
-| Next Difference | `Ctrl+N` or `Alt+Down` |
-| Previous Difference | `Ctrl+P` or `Alt+Up` |
+| Save | `Ctrl+S` |
+| Save As… | `F12` |
+| Undo | `Ctrl+Z` |
+| Redo | `Ctrl+Y` or `Shift+Ctrl+Z` |
+| Cut / Copy / Paste | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
+| Select All | `Ctrl+A` |
+| Copy to Left | `Ctrl+L` |
+| Copy to Right | `Ctrl+R` |
+| Insert Mode (insert or overwrite) | `Insert` |
+| Switch between hex and character column | `Tab` |
+| Next Difference Bytes | `Ctrl+N` or `Alt+Down` |
+| Previous Difference Bytes | `Ctrl+P` or `Alt+Up` |
+| Find… | `Ctrl+F` |
+| Replace… | `Ctrl+H` |
+| Find Next / Find Previous | `F3` / `Shift+F3` |
 | Go To Offset… | `Ctrl+G` |
 
 ## Picture Compare
@@ -245,6 +280,8 @@ In the find bar, `Enter` finds the next match, `Shift+Enter` finds the previous 
 | Save As… | `Shift+Ctrl+S` |
 | Reload | `F5` |
 | Word Wrap | `Alt+Z` |
+| Find… / Replace… | `Ctrl+F` / `Ctrl+H` |
+| Find Next / Find Previous | `F3` / `Shift+F3` |
 
 ## Text Patch
 

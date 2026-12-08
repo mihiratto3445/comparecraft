@@ -171,7 +171,24 @@ Each of these asks for confirmation before the operation is carried out. All are
 
 ## Archive Types
 
-This page lists the archive types CompareCraft knows: Zip (`*.zip;*.jar;*.war`), Tar (`*.tar`), Gzip (`*.gz;*.tgz`) and 7-Zip (`*.7z`). Archives are compared as files. Browsing archive contents as folders is not supported yet.
+This page sets which file names are archives, as `;`-separated name masks for each type. Files that match can be browsed as folders in Folder Compare; see [Archives](folder-compare.md#archives).
+
+| Type | Default masks |
+| --- | --- |
+| Zip | `*.zip;*.jar;*.war;*.ear` |
+| Tar | `*.tar` |
+| Tar + gzip | `*.tar.gz;*.tgz` |
+| Tar + bzip2 | `*.tar.bz2;*.tbz2;*.tbz` |
+| Tar + xz | `*.tar.xz;*.txz` |
+| Tar + zstd | `*.tar.zst;*.tzst` |
+| 7-Zip | `*.7z` |
+| RAR | `*.rar` |
+| Debian package | `*.deb;*.udeb;*.ddeb` |
+| Gzip, Bzip2, Xz, Zstd (one file) | `*.gz`, `*.bz2`, `*.xz`, `*.zst` |
+
+Add masks to read other names as a type, for example `*.apk;*.nupkg` for Zip. Clear a type's masks to treat its files as plain files. When several masks match, the longest one wins, so `archive.tar.gz` is Tar + gzip rather than a single gzip file. For a single compressed file, the name of the file inside is the archive name without the part after the mask's `*` (`app.log.gz` holds `app.log`), or without its last extension for other masks. **Restore Default Masks** puts back the masks above.
+
+The masks apply to the application, the command line and scripts. Only Zip archives can be changed; the others are read-only.
 
 ## Toolbars, Shortcuts
 
@@ -220,7 +237,7 @@ For example: `code --diff %1 %2`.
 ### Interface
 
 - **Show hints (tooltips)** (on by default): shows tooltips when you hover over buttons.
-- **ESC closes file views** (off by default): pressing `Esc` closes the current tab, unless it is a Folder Compare or Folder Sync tab.
+- **ESC closes the current view** (on by default): pressing `Esc` closes the current tab and returns to the tab that opened it. For example, `Esc` in a file opened from Folder Compare goes back to that folder comparison, and pressing it again closes the folder comparison too, until you are back at Home. `Esc` still cancels first when there is something to cancel: an edit, the find bar, a menu, a dialog, Compare To or Align With. A tab with unsaved changes asks before it closes.
 
 ### Metrics
 

@@ -1,8 +1,10 @@
 import { createRoot, createEffect, createSignal } from "solid-js";
 import { createStore, reconcile, unwrap } from "solid-js/store";
 import { api, type FolderOptions, type ViewKind } from "./api";
+import { defaultArchiveTypes } from "./archiveTypes";
 import { defaultPresetSettings, normalizePresetSettings, type ComparisonPresetSettings } from "./comparisonPresets";
 import { editorFontCss } from "./editorFonts";
+import type { FileFormat } from "./fileFormats";
 
 /** One "Open With" application: `%1`/`%2` (or `%F`) stand for the selected file(s). */
 export interface OpenWithApp {
@@ -76,7 +78,8 @@ export interface Settings {
   // Open With
   openWith: OpenWithApp[];
   // Tweaks
-  escClosesFileViews: boolean;
+  /** Esc closes the active tab and returns to the tab that opened it. */
+  escClosesViews: boolean;
   showHints: boolean;
   columnLine: number;
   extraLineSpacing: number;
@@ -85,11 +88,23 @@ export interface Settings {
   filterPresets: FilterPreset[];
   // View state shared by all folder views
   showToolbar: boolean;
+  /** Folder views show the status log pane (View › Log). */
+  folderShowLog: boolean;
+  /** Height of the folder status log pane, in pixels. */
+  folderLogHeight: number;
   folderColumns: { size: boolean; modified: boolean };
   /** Session defaults for new folder comparisons ("Also update session defaults"). */
   folderDefaults: Partial<FolderOptions> | null;
   filterHistory: string[];
+  /** Archive name masks by type id (Options › Archive Types), `;`-separated. */
+  archiveTypes: Record<string, string>;
   comparisonPresets: ComparisonPresetSettings;
+  /** Edited file formats (Tools › File Formats); null keeps the built-in list. */
+  fileFormats: FileFormat[] | null;
+  /** View › Syntax Highlighting default for text views. */
+  syntaxHighlight: boolean;
+  /** View › Visible Whitespace default for text views. */
+  visibleWhitespace: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -132,7 +147,7 @@ export const DEFAULT_SETTINGS: Settings = {
   useTrash: true,
   keymap: {},
   openWith: [],
-  escClosesFileViews: false,
+  escClosesViews: true,
   showHints: true,
   columnLine: 0,
   extraLineSpacing: 0,
@@ -145,10 +160,16 @@ export const DEFAULT_SETTINGS: Settings = {
     { name: "Exclude build output", mask: "*.*;-node_modules\\;-target\\;-dist\\;-build\\;-bin\\;-obj\\" },
   ],
   showToolbar: true,
+  folderShowLog: true,
+  folderLogHeight: 120,
   folderColumns: { size: true, modified: true },
   folderDefaults: null,
   filterHistory: [],
+  archiveTypes: defaultArchiveTypes(),
   comparisonPresets: defaultPresetSettings(),
+  fileFormats: null,
+  syntaxHighlight: true,
+  visibleWhitespace: false,
 };
 
 /** Colors that can be changed on the Appearance page: CSS variable -> label. */
@@ -177,6 +198,7 @@ export const [comparisonPresetWarnings, setComparisonPresetWarnings] = createSig
 function normalize(raw: unknown): Settings {
   const s = { ...clone(DEFAULT_SETTINGS), ...((raw && typeof raw === "object" ? raw : {}) as Partial<Settings>) };
   s.folderColumns = { ...DEFAULT_SETTINGS.folderColumns, ...(s.folderColumns ?? {}) };
+  s.archiveTypes = { ...defaultArchiveTypes(), ...(s.archiveTypes ?? {}) };
   const presets = normalizePresetSettings(s.comparisonPresets);
   s.comparisonPresets = presets.value;
   setComparisonPresetWarnings(presets.warnings);

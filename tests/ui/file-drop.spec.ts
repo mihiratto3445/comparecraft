@@ -93,15 +93,16 @@ test("on Home one item fills the next quick compare box, two open the comparison
   await page.goto("/tests/ui/");
   const home = page.locator(".home");
   await expect(home).toBeVisible();
+  // Drop on Home itself, away from the comparison icons, which take drops of their own.
   const boxes = home.locator(".quick .path-input");
-  await drop(page, [l], await at(home, 0.8, 0.3));
+  await drop(page, [l], await at(home.locator(".home-hint")));
   await expect(boxes.nth(0)).toHaveValue(l);
-  await drop(page, [r], await at(home, 0.8, 0.3));
+  await drop(page, [r], await at(home.locator(".home-hint")));
   await expect(boxes.nth(1)).toHaveValue(r);
   await drop(page, [folders.left], await at(boxes.nth(1)));
   await expect(boxes.nth(1)).toHaveValue(folders.left);
 
-  await drop(page, [l, r], await at(home, 0.8, 0.3));
+  await drop(page, [l, r], await at(home.locator(".home-hint")));
   await expect(page.locator(".tab.active .tab-kind")).toHaveText("Text Compare");
   await expect(firstLine(page, 1)).toHaveText("two");
 
@@ -146,4 +147,21 @@ test("folders dropped one at a time on a new folder comparison go to the side wh
   await drop(page, [third], await at(view(page).locator('.pathbar[data-side="0"]')));
   await expect(pathBox(page, 0)).toHaveValue(third);
   await expect(pathBox(page, 1)).toHaveValue(folders.right);
+});
+
+test("items dropped on a Home comparison icon open in that kind of comparison", async ({ page, folders }) => {
+  await folders.pair("a.txt", "one\n", "two\n");
+  const [l, r] = [join(folders.left, "a.txt"), join(folders.right, "a.txt")];
+  await page.goto("/tests/ui/");
+  const hex = page.locator(".home .kind-btn", { hasText: "Hex Compare" });
+  await expect(hex).toBeVisible();
+  const point = await at(hex);
+  await send(page, { type: "enter", paths: [l, r], ...point });
+  await send(page, { type: "over", paths: [l, r], ...point });
+  await expect(hex).toHaveClass(/drop-target/);
+  await send(page, { type: "drop", paths: [l, r], ...point });
+  // Text files would open in Text Compare automatically; the icon decides the viewer.
+  await expect(page.locator(".tab.active .tab-kind")).toHaveText("Hex Compare");
+  await expect(pathBox(page, 0)).toHaveValue(l);
+  await expect(pathBox(page, 1)).toHaveValue(r);
 });
