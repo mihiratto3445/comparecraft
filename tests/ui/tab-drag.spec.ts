@@ -94,3 +94,17 @@ test("a window opened for a moved tab shows that tab", async ({ page, folders })
   await expect(page.locator(".tab.active")).toContainText("a.txt");
   await expect(page.locator(".tab-view:visible .tpane").first().locator(".trow").first()).toContainText("one", { timeout: LOAD_TIMEOUT });
 });
+
+test("each tab shows the icon of its comparison type", async ({ page, folders }) => {
+  await folders.pair("a.txt", "one\n", "uno!\n");
+  await folders.open(page);
+  const firstRow = page.locator(".tab-view:visible .tpane").first().locator(".trow").first();
+  await page.locator(".frow").filter({ hasText: "a.txt" }).dblclick();
+  await expect(firstRow).toContainText("one", { timeout: LOAD_TIMEOUT });
+
+  const icons = page.locator(".tab:not(.home-tab) svg.tab-icon");
+  await expect(icons).toHaveCount(2);
+  // Folder and text tabs draw different icons.
+  const [folderIcon, textIcon] = await icons.evaluateAll((els) => els.map((el) => el.innerHTML));
+  expect(folderIcon).not.toBe(textIcon);
+});

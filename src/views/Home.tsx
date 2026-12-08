@@ -28,7 +28,8 @@ const MORE_KINDS: Kind[] = [
 ];
 
 const ALL_KINDS = [...MAIN_KINDS, ...MORE_KINDS];
-const kindIcon = (kind: ViewKind): IconName => ALL_KINDS.find((k) => k.kind === kind)?.icon ?? "session";
+/** Icon for a comparison type, also used on the tabs. */
+export const kindIcon = (kind: ViewKind): IconName => ALL_KINDS.find((k) => k.kind === kind)?.icon ?? "session";
 
 const DAY_MS = 86_400_000;
 const WEEK_DAYS = 7;

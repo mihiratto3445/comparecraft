@@ -220,6 +220,9 @@ button.link {
   font-size: 12px;
   white-space: nowrap;
 }
+.tab-icon {
+  flex: none;
+}
 .tab-kind {
   font-size: 10px;
   text-transform: uppercase;
